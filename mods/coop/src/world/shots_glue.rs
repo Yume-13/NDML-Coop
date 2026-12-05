@@ -58,6 +58,7 @@ use super::super::state::{self, Stats};
 use super::super::windup::{self, Lead};
 use super::{ROLE_CLIENT, ROLE_HOST, ROLE_OFF, WorldHooks, hook_or_warn, object_of, read};
 use crate::damage::glue::PlayerSide;
+use crate::hook_safety::CallDepth;
 
 /// The wire index of `x` and `y` in [`state::BUILTINS`] (the depth and the
 /// rest are written by the state after the create).
@@ -83,6 +84,8 @@ pub(super) struct ShotsState {
     /// Object -> its instances can be wind-ups ([`windup::eligible`]),
     /// cached.
     windup_of: HashMap<u32, bool>,
+    /// Object -> an announcer ([`windup::ANNOUNCERS`], by ancestry), cached.
+    announcer_of: HashMap<u32, bool>,
     /// Wind-ups come one at a time ([`windup::Overlaps`]): what each maker
     /// made last, and the objects found continuous by enemy type.
     overlaps: windup::Overlaps,
@@ -95,8 +98,8 @@ pub(super) struct ShotsState {
     /// Inside a site that runs: host, a world site of a shared shot (what
     /// it makes is shared); joining game, a player site (what it makes
     /// there is this game's own).
-    world_site: u32,
-    player_site: u32,
+    world_site: CallDepth,
+    player_site: CallDepth,
     /// Host: `StateNames` to send ahead of this frame's births.
     names_out: Vec<Message>,
     /// The host is there (a joining game vetoes world ends only then).
@@ -110,14 +113,12 @@ pub(super) struct ShotsState {
 }
 
 impl ShotsState {
-    /// Forget the tables, the sites and the aims; the caches stay.
+    /// Forget the tables and the aims; the caches stay.
     pub(super) fn clear(&mut self) {
         self.host.clear();
         self.client.clear();
         self.names_out.clear();
         self.avatars = None;
-        self.world_site = 0;
-        self.player_site = 0;
         self.overlaps.clear();
         self.attack_notes.clear();
         self.shot_makers.clear();
@@ -160,12 +161,12 @@ pub struct ThingLinks {
     /// A partner's [`ThingRef`] to the proxy drawn for it here.
     pub proxy: Box<dyn Fn(ThingRef) -> Option<Value> + Send + Sync>,
     /// The proxies drawn here for the partner's instances of these objects
-    /// (the owner's object indices): (owner, key, object, proxy).
+    /// (the owner's object indices).
     pub proxies_of: Box<ProxiesOfFn>,
 }
 
 /// [`ThingLinks::proxies_of`].
-pub type ProxiesOfFn = dyn Fn(&[u16]) -> Vec<(PeerId, u16, u16, Value)> + Send + Sync;
+pub type ProxiesOfFn = dyn Fn(&[u16]) -> Vec<crate::mirror::DrawnProxy> + Send + Sync;
 
 /// [`ThingLinks::key_of`].
 pub type ThingKeyFn = dyn Fn(&Instance<'_>) -> Option<ThingRef> + Send + Sync;
@@ -244,7 +245,7 @@ impl WorldHooks {
         if crate::game::held_at("world").is_some() {
             return None;
         }
-        Some(match self.class_of(call, obj, false) {
+        Some(match self.class_of(call, obj) {
             Some(super::Class::Enemy { .. }) => true,
             Some(_) => match self.shot_kind(call, obj) {
                 Some(BEAM_KIND) => self.host_beam(obj, BEAM_KIND),
@@ -269,7 +270,7 @@ impl WorldHooks {
             (o.local_roots.clone(), o.effect, o.pooled)
         };
         let facts = windup::ObjectFacts {
-            other: matches!(self.class_of(call, obj, false), Some(super::Class::Other)),
+            other: matches!(self.class_of(call, obj), Some(super::Class::Other)),
             player_family: self.player_family(call, obj),
             local_root: roots
                 .iter()
@@ -279,6 +280,21 @@ impl WorldHooks {
         };
         let b = windup::eligible(facts);
         self.lock().shots.windup_of.insert(obj, b);
+        b
+    }
+
+    /// Whether `obj` is an announcer ([`windup::ANNOUNCERS`] or a child of
+    /// one). Cached.
+    fn announcer_object(&self, call: &Call<'_>, obj: u32) -> bool {
+        let roots = {
+            let st = self.lock();
+            if let Some(&b) = st.shots.announcer_of.get(&obj) {
+                return b;
+            }
+            st.objects.as_ref().map_or_default(|o| o.announcers.clone())
+        };
+        let b = roots.iter().any(|&a| self.ancestor(call, obj, Some(a)));
+        self.lock().shots.announcer_of.insert(obj, b);
         b
     }
 
@@ -334,14 +350,8 @@ impl WorldHooks {
     /// (scratch: the host's comes), except inside a site of its own player's.
     fn attack_shared(&self, call: &Call<'_>, role: u8) -> bool {
         let maker = call.instance().map(|i| i.key());
-        let st = self.lock();
-        if role == ROLE_HOST {
-            st.shots.world_site > 0 || maker.is_some_and(|k| st.shots.host.shared(k))
-        } else {
-            self.shot.making.load(Ordering::Relaxed)
-                || (st.shots.player_site == 0
-                    && maker.is_some_and(|k| st.shots.client.shared(k).is_some()))
-        }
+        let making = self.shot.making.load(Ordering::Relaxed);
+        attack_shared_by(role, &self.lock().shots, making, maker)
     }
 
     /// The wind-up rule's facts about a create's maker (`self`)
@@ -381,10 +391,10 @@ impl WorldHooks {
                 (
                     st.client.net_id(key).is_some(),
                     st.client.is_fresh(key) || st.building == Some(key),
-                    st.copy_deaths > 0,
+                    st.copy_deaths.inside(),
                     st.shots.client.shared(key).is_some(),
                     st.shots.client.windup_keys.contains(&key),
-                    st.shots.player_site > 0,
+                    st.shots.player_site.inside(),
                     false,
                 )
             }
@@ -401,7 +411,7 @@ impl WorldHooks {
         // event alone (`die_like_host`): what it makes there is that event's.
         let end_unseen = dying
             && windup::end_unseen(
-                in_destroy || (role == ROLE_CLIENT && self.lock().copy_deaths > 0),
+                in_destroy || (role == ROLE_CLIENT && self.lock().copy_deaths.inside()),
                 partner_kill || predicted,
             );
         // A shared wind-up, not a shared shot or charge-up (what those make
@@ -410,11 +420,13 @@ impl WorldHooks {
         let windup =
             candidate || (shared && !shot && obj.is_some_and(|o| self.windup_object(call, o)));
         // A shared shot's ending ([`windup::ending`]), and a shared non-shot
-        // that follows nothing (that ending's lineage).
+        // that follows nothing and is no announcer (that ending's lineage).
         let ending = windup::ending(shared && shot, in_destroy, own_site);
+        let lineage = shared && windup && !candidate;
         let kin = windup::kin(
-            shared && windup && !candidate,
-            shared && windup && !candidate && self.maker_follows(call, role, &me),
+            lineage,
+            lineage && self.maker_follows(call, role, &me),
+            lineage && obj.is_some_and(|o| self.announcer_object(call, o)),
         );
         windup::Maker {
             enemy,
@@ -453,7 +465,8 @@ impl WorldHooks {
         if !windup::candidate(m) {
             return None;
         }
-        let free = windup::free(m);
+        // The host's wherever it is: an ending's lineage, or an announcer.
+        let free = windup::host_wherever(m, self.announcer_object(call, obj));
         {
             let mut st = self.lock();
             if !free {
@@ -466,6 +479,7 @@ impl WorldHooks {
         Some(super::PartNote::Windup {
             scratch: role == ROLE_CLIENT,
             free,
+            announced: free && !windup::free(m),
         })
     }
 
@@ -540,7 +554,13 @@ impl WorldHooks {
     /// After that create: the host's birth (read a frame later, its maker's
     /// `with` block and first step having shaped it, at its birth's time);
     /// a joining game's candidate.
-    pub(super) fn windup_created(&self, call: &Call<'_>, scratch: bool, free: bool) {
+    pub(super) fn windup_created(
+        &self,
+        call: &Call<'_>,
+        scratch: bool,
+        free: bool,
+        #[allow(unused_variables)] announced: bool,
+    ) {
         let Some(id) = call.result().filter(is_instance) else {
             return;
         };
@@ -646,10 +666,10 @@ impl WorldHooks {
     }
 
     /// Host, at the end of a wind-up candidate's birth frame: kept only
-    /// when it follows an enemy and is no dependency (one an enemy's
+    /// when [`windup::kept`] says so and it is no dependency (one an enemy's
     /// variable names is the generic transfer's).
     fn windups_host_check(&self, call: &Call<'_>) {
-        let check: Vec<(usize, Value)> = {
+        let check: Vec<(usize, Value, bool)> = {
             let mut st = self.lock();
             let frame = st.frame;
             let free = std::mem::take(&mut st.shots.host.free);
@@ -657,8 +677,8 @@ impl WorldHooks {
                 .host
                 .born
                 .iter()
-                .filter(|b| b.windup && b.frame == frame && !free.contains(&b.key))
-                .map(|b| (b.key, b.value.clone()))
+                .filter(|b| b.windup && b.frame == frame)
+                .map(|b| (b.key, b.value.clone(), free.contains(&b.key)))
                 .collect()
         };
         if check.is_empty() {
@@ -666,11 +686,11 @@ impl WorldHooks {
         }
         let drop: HashSet<usize> = check
             .into_iter()
-            .filter(|(key, id)| {
-                self.lock().host.net_id(*key).is_some()
-                    || (self.exists(call, id) && !self.windup_follows(call, ROLE_HOST, id))
+            .filter(|(key, id, free)| {
+                (!free && self.lock().host.net_id(*key).is_some())
+                    || (self.exists(call, id) && !self.windup_kept(call, ROLE_HOST, id, *free))
             })
-            .map(|(k, _)| k)
+            .map(|(k, _, _)| k)
             .collect();
         if drop.is_empty() {
             return;
@@ -682,8 +702,17 @@ impl WorldHooks {
             .retain(|b| !(b.windup && drop.contains(&b.key)));
     }
 
+    /// Whether a wind-up candidate stays one at the end of its birth frame
+    /// ([`windup::kept`]).
+    fn windup_kept(&self, call: &Call<'_>, role: u8, id: &Value, free: bool) -> bool {
+        if self.mirror_player_side(call, id) {
+            return windup::kept(free, false, true);
+        }
+        windup::kept(free, free || self.windup_follows(call, role, id), false)
+    }
+
     /// Joining game, at the frame's end: the copies' own wind-ups that
-    /// follow an enemy are scratch (the host's come), removed silently
+    /// [`windup::kept`] keeps are scratch (the host's come), removed silently
     /// before anything draws them; the rest are left alone. All are checked
     /// before any goes (a ring's `leader` can be its warning).
     fn windups_scratch_clear(&self, call: &Call<'_>) {
@@ -701,8 +730,7 @@ impl WorldHooks {
         let scratch: Vec<Value> = windups
             .into_iter()
             .filter(|(key, id)| {
-                self.exists(call, id)
-                    && (free.contains(key) || self.windup_follows(call, ROLE_CLIENT, id))
+                self.exists(call, id) && self.windup_kept(call, ROLE_CLIENT, id, free.contains(key))
             })
             .map(|(_, id)| id)
             .collect();
@@ -849,10 +877,18 @@ impl WorldHooks {
             _ => 0,
         };
         {
-            let mut st = self.lock();
+            let st = self.lock();
             match depth {
-                1 => st.shots.world_site += 1,
-                2 => st.shots.player_site += 1,
+                1 => {
+                    st.shots
+                        .world_site
+                        .enter("the host's world-site depth (shots)");
+                }
+                2 => {
+                    st.shots
+                        .player_site
+                        .enter("the joining game's player-site depth (shots)");
+                }
                 _ => {}
             }
         }
@@ -961,7 +997,7 @@ impl WorldHooks {
         stats.not_replicated.iter().any(|(k, obj, _)| {
             *k != key
                 && matches!(
-                    self.class_of(call, u32::from(*obj), false),
+                    self.class_of(call, u32::from(*obj)),
                     Some(super::Class::EnemyShot)
                 )
         })
@@ -978,7 +1014,7 @@ impl WorldHooks {
         [me, other].into_iter().flatten().find_map(|i| {
             let key = i.key();
             if role == ROLE_HOST {
-                if let Some(s) = st.shots.host.live.get(&key) {
+                if let Some((_, s)) = st.shots.host.live.at(key) {
                     return Some((key, s.value.clone(), s.object, Kind::Shared));
                 }
                 st.shots
@@ -1021,10 +1057,14 @@ impl WorldHooks {
     fn shot_site_after(&self, call: &Call<'_>, note: Option<SiteNote>) {
         let Some(n) = note else { return };
         {
-            let mut st = self.lock();
+            let st = self.lock();
             match n.depth {
-                1 => st.shots.world_site = st.shots.world_site.saturating_sub(1),
-                2 => st.shots.player_site = st.shots.player_site.saturating_sub(1),
+                1 => {
+                    st.shots.world_site.leave();
+                }
+                2 => {
+                    st.shots.player_site.leave();
+                }
                 _ => {}
             }
         }
@@ -1038,21 +1078,21 @@ impl WorldHooks {
             return;
         }
         let c = if changed { cause::CHANGED } else { n.cause };
-        self.shot_ended(n.key, Some(c));
+        self.shot_ended(n.key, None, Some(c));
     }
 
     /// After a player's sweeping site ([`EndClass::PlayerSweep`]): every
     /// shared shot gone now is that player's end.
     fn shot_sweep_after(&self, call: &Call<'_>) {
         let role = self.role();
-        let live: Vec<(usize, Value)> = {
+        let live: Vec<(usize, Option<u32>, Value)> = {
             let st = self.lock();
             if role == ROLE_HOST {
                 st.shots
                     .host
                     .live
                     .iter()
-                    .map(|(k, s)| (*k, s.value.clone()))
+                    .map(|(k, sid, s)| (k, Some(sid), s.value.clone()))
                     .collect()
             } else {
                 st.shots
@@ -1060,25 +1100,26 @@ impl WorldHooks {
                     .made
                     .values()
                     .filter(|m| m.gone_at.is_none())
-                    .map(|m| (m.key, m.value.clone()))
+                    .map(|m| (m.key, Some(m.id), m.value.clone()))
                     .collect()
             }
         };
-        for (key, id) in live {
+        for (key, sid, id) in live {
             if !self.exists(call, &id) {
-                self.shot_ended(key, Some(cause::PLAYER));
+                self.shot_ended(key, sid, Some(cause::PLAYER));
             }
         }
     }
 
     /// The shot at `key` ended here with `cause` (`None`: no known site).
-    fn shot_ended(&self, key: usize, c: Option<u8>) {
+    /// `sid` names the shot when the caller holds its id.
+    fn shot_ended(&self, key: usize, sid: Option<u32>, c: Option<u8>) {
         let role = self.role();
         let mut st = self.lock();
         if role == ROLE_HOST {
             let now = st.repl.now_ms;
             let c = c.unwrap_or(cause::UNKNOWN);
-            let ended = st.shots.host.end(key, now, c);
+            let ended = st.shots.host.end(key, sid, now, c);
             if let Some(id) = ended {
                 st.shots.aims_host.forget(AimSubject::Shot(id));
             }
@@ -1089,7 +1130,7 @@ impl WorldHooks {
         } else {
             let shown = st.repl.shown_ms.unwrap_or(0);
             let host_now = st.repl.host_now_ms.unwrap_or(shown);
-            let id = st.shots.client.by_key.get(&key).copied();
+            let id = sid.or_else(|| st.shots.client.by_key.stamp(key));
             if let Some(id) = id {
                 st.shots.client.gone_here(id, shown, host_now, c);
             }
@@ -1320,6 +1361,7 @@ impl WorldHooks {
     /// shared from now on, [`FiredShot::replaces`]) and queue its birth.
     /// `promote`: an enemy attack it follows with no twin by id is shared
     /// first (one level down, no further).
+    #[allow(clippy::too_many_lines)] // one shot's capture, references, birth and live entry
     fn shot_send(
         &self,
         call: &Call<'_>,
@@ -1383,7 +1425,7 @@ impl WorldHooks {
         };
         super::followers::dress(&mut fired, &followers, followers_world, &mut st.followers);
         st.shots.host.fires.push(fired);
-        st.shots.host.live.insert(
+        st.shots.host.go_live(
             key,
             sh::HostShot {
                 id: sid,
@@ -1392,6 +1434,7 @@ impl WorldHooks {
                 target,
                 steer,
             },
+            now,
         );
         drop(st);
         // Aimed at the other player now, not at the next re-pick.
@@ -1420,7 +1463,7 @@ impl WorldHooks {
                 _ => continue,
             };
             if !matches!(
-                self.class_of(call, u32::from(obj), false),
+                self.class_of(call, u32::from(obj)),
                 Some(super::Class::EnemyShot)
             ) {
                 continue;
@@ -1489,7 +1532,7 @@ impl WorldHooks {
                 _ => continue,
             };
             if matches!(
-                self.class_of(call, u32::from(obj), false),
+                self.class_of(call, u32::from(obj)),
                 Some(super::Class::EnemyShot)
             ) {
                 continue;
@@ -1613,7 +1656,7 @@ impl WorldHooks {
                 .host
                 .net_id(key)
                 .map(AimSubject::Enemy)
-                .or_else(|| st.shots.host.live.get(&key).map(|s| AimSubject::Shot(s.id)));
+                .or_else(|| st.shots.host.live.stamp(key).map(AimSubject::Shot));
             let Some(subject) = subject else { return };
             let remote = st
                 .host
@@ -1647,7 +1690,7 @@ impl WorldHooks {
                 .host
                 .net_id(key)
                 .map(AimSubject::Enemy)
-                .or_else(|| st.shots.host.live.get(&key).map(|s| AimSubject::Shot(s.id)));
+                .or_else(|| st.shots.host.live.stamp(key).map(AimSubject::Shot));
             (subject, st.repl.now_ms)
         };
         if let Some(subject) = subject {
@@ -1666,13 +1709,11 @@ impl WorldHooks {
         let key = me.key();
         let (thing, mine) = {
             let st = self.lock();
-            let subject = st.client.net_id(key).map(AimSubject::Enemy).or_else(|| {
-                st.shots
-                    .client
-                    .by_key
-                    .get(&key)
-                    .map(|id| AimSubject::Shot(*id))
-            });
+            let subject = st
+                .client
+                .net_id(key)
+                .map(AimSubject::Enemy)
+                .or_else(|| st.shots.client.by_key.stamp(key).map(AimSubject::Shot));
             let Some(subject) = subject else {
                 return false;
             };
@@ -1834,7 +1875,7 @@ impl WorldHooks {
             .host
             .live
             .iter()
-            .map(|(k, s)| (*k, s.value.clone()))
+            .map(|(k, _, s)| (k, s.value.clone()))
             .collect();
         for (key, id) in live {
             if self.shot_turn(call, &id) <= 0.0 {
@@ -1864,10 +1905,7 @@ impl WorldHooks {
         let mut obj = None;
         let _ = call.with(&t, |inst, _| obj = object_of(&inst));
         let Some(obj) = obj else { return };
-        if matches!(
-            self.class_of(call, obj, false),
-            Some(super::Class::EnemyShot)
-        ) {
+        if matches!(self.class_of(call, obj), Some(super::Class::EnemyShot)) {
             self.shot_promote(call, &refl, own, &t);
         }
     }
@@ -1875,19 +1913,19 @@ impl WorldHooks {
     /// Host: shared shots gone without a site's word (an unknown path), or
     /// changed into another object.
     fn shots_host_sweep(&self, call: &Call<'_>) {
-        let live: Vec<(usize, Value, u32)> = self
+        let live: Vec<(usize, u32, Value, u32)> = self
             .lock()
             .shots
             .host
             .live
             .iter()
-            .map(|(k, s)| (*k, s.value.clone(), s.object))
+            .map(|(k, sid, s)| (k, sid, s.value.clone(), s.object))
             .collect();
-        for (key, id, obj) in live {
+        for (key, sid, id, obj) in live {
             match self.shot_presence(call, &id, obj) {
                 Here::Same | Here::Asleep => {}
-                Here::Changed => self.shot_ended(key, Some(cause::CHANGED)),
-                Here::Gone => self.shot_ended(key, None),
+                Here::Changed => self.shot_ended(key, Some(sid), Some(cause::CHANGED)),
+                Here::Gone => self.shot_ended(key, Some(sid), None),
             }
         }
     }
@@ -1933,21 +1971,21 @@ impl WorldHooks {
     /// Client: made shots gone with no site's word (an unknown path), or
     /// changed into another object (the local player's reflect: reported).
     fn shots_client_sweep(&self, call: &Call<'_>) {
-        let made: Vec<(usize, Value, u32)> = {
+        let made: Vec<(usize, u32, Value, u32)> = {
             let st = self.lock();
             st.shots
                 .client
                 .made
                 .values()
                 .filter(|m| m.gone_at.is_none())
-                .map(|m| (m.key, m.value.clone(), m.object))
+                .map(|m| (m.key, m.id, m.value.clone(), m.object))
                 .collect()
         };
-        for (key, id, obj) in made {
+        for (key, sid, id, obj) in made {
             match self.shot_presence(call, &id, obj) {
                 Here::Same | Here::Asleep => {}
-                Here::Changed => self.shot_ended(key, Some(cause::CHANGED)),
-                Here::Gone => self.shot_ended(key, None),
+                Here::Changed => self.shot_ended(key, Some(sid), Some(cause::CHANGED)),
+                Here::Gone => self.shot_ended(key, Some(sid), None),
             }
         }
     }
@@ -1998,12 +2036,15 @@ impl WorldHooks {
 
     /// Client: make one shot and give it the host's state. A reference to an
     /// enemy whose copy is not here is `noone` (a death shot's maker is gone
-    /// on the host too).
+    /// on the host too). A shot of an object this game lacks is not made.
     fn shot_make(&self, call: &Call<'_>, due: &sh::Due) {
         let (Some(refl), Some(create)) = (self.h.reflect, self.h.instance_create) else {
             return;
         };
         let shot = &due.shot;
+        if !self.object_here(call, u32::from(shot.object)) {
+            return;
+        }
         let mut noone = 0u64;
         let vars: Vec<(String, StateValue)> = {
             let named = self.gen_named_vars(shot.object, &shot.vars);
@@ -2118,18 +2159,20 @@ impl WorldHooks {
                 continue;
             };
             let mut best: Option<(Value, f32)> = None;
-            let _ = call.with(&Value::object(u32::from(o)), |inst, _| {
-                let (Some(ix), Some(iy)) = (read(&inst, bv::X), read(&inst, bv::Y)) else {
-                    return;
-                };
-                let d = (ix - x).hypot(iy - y);
-                if d <= sh::PLACE_NEAR_PX
-                    && best.as_ref().is_none_or(|b| d < b.1)
-                    && let Ok(v) = inst.builtin_value("id")
-                {
-                    best = Some((v, d));
-                }
-            });
+            if self.object_here(call, u32::from(o)) {
+                let _ = call.with(&Value::object(u32::from(o)), |inst, _| {
+                    let (Some(ix), Some(iy)) = (read(&inst, bv::X), read(&inst, bv::Y)) else {
+                        return;
+                    };
+                    let d = (ix - x).hypot(iy - y);
+                    if d <= sh::PLACE_NEAR_PX
+                        && best.as_ref().is_none_or(|b| d < b.1)
+                        && let Ok(v) = inst.builtin_value("id")
+                    {
+                        best = Some((v, d));
+                    }
+                });
+            }
             if let Some((v, _)) = best
                 && state::set_var(call, r, id, name, &v)
             {
@@ -2371,9 +2414,24 @@ fn register_ending_observer(ctx: &ModContext, w: &Arc<WorldHooks>) {
     }
 }
 
+/// [`WorldHooks::attack_shared`]'s rule over the shots' tables.
+fn attack_shared_by(role: u8, s: &ShotsState, making: bool, maker: Option<usize>) -> bool {
+    if role == ROLE_HOST {
+        s.world_site.inside() || maker.is_some_and(|k| s.host.shared(k))
+    } else {
+        making || (!s.player_site.inside() && maker.is_some_and(|k| s.client.shared(k).is_some()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shots_xy_indices_name_x_and_y() {
+        assert_eq!(crate::world::state::BUILTINS[usize::from(BUILTIN_X)], "x");
+        assert_eq!(crate::world::state::BUILTINS[usize::from(BUILTIN_Y)], "y");
+    }
 
     #[test]
     fn a_missing_copy_is_noone_and_a_present_one_stays() {
@@ -2391,5 +2449,32 @@ mod tests {
             &|n| n == 2
         ));
         assert!(!names_pending(&StateValue::Real(2.0), &|_| true));
+    }
+
+    /// A site left open by a contained error stays open for that frame only.
+    #[test]
+    fn a_site_left_open_by_a_contained_error_is_closed_at_the_frame_boundary() {
+        const SHOT: usize = 0x7000;
+        let mut s = ShotsState::default();
+        s.client.made(4, SHOT, Value::Real(100_001.0), 300);
+        assert!(
+            attack_shared_by(ROLE_CLIENT, &s, false, Some(SHOT)),
+            "a made shot's blast: the host's comes (scratch here)"
+        );
+        // The player site's `before` runs and its `after` never does.
+        s.player_site.enter("a test's player site");
+        assert!(
+            !attack_shared_by(ROLE_CLIENT, &s, false, Some(SHOT)),
+            "inside the joining player's own site: that player's"
+        );
+        crate::hook_safety::next_frame();
+        assert!(
+            attack_shared_by(ROLE_CLIENT, &s, false, Some(SHOT)),
+            "the next frame: the host's again"
+        );
+        s.world_site.enter("a test's world site");
+        assert!(attack_shared_by(ROLE_HOST, &s, false, None));
+        crate::hook_safety::next_frame();
+        assert!(!attack_shared_by(ROLE_HOST, &s, false, None));
     }
 }

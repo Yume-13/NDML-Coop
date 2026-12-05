@@ -289,6 +289,9 @@ impl WorldHooks {
         let facts = {
             let mut st = self.lock();
             if Some(partner) == st.me {
+                // It chases no partner's thing now, so that thing's release
+                // must not move it.
+                st.decoy.chasing.remove(&key);
                 return None;
             }
             let f = st.decoy.partners.get(&partner).copied();
@@ -307,8 +310,8 @@ impl WorldHooks {
         wanted.push(rule.egg);
         let proxies: Vec<(u16, u16, Value)> = (links.proxies_of)(&wanted)
             .into_iter()
-            .filter(|(owner, ..)| *owner == partner)
-            .map(|(_, k, obj, id)| (k, obj, id))
+            .filter(|p| p.owner == partner)
+            .map(|p| (p.key, p.object, p.id))
             .collect();
         let mut things = Vec::with_capacity(proxies.len());
         for (i, (_, obj, id)) in proxies.iter().enumerate() {

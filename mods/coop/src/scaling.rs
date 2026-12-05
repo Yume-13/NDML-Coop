@@ -31,6 +31,7 @@
 //!   (`start_held`) through the whole co-op run it makes (`save_protect`, kept after a
 //!   disconnect), and while the host's run settings are held (`rules_held`).
 //! * Leaderboards: no upload while linked or in such a run ([`upload_blocked`]).
+//! * Scaling is off without a link. The save and upload blocks are not.
 
 #![forbid(unsafe_code)]
 
@@ -123,6 +124,12 @@ impl Flags {
     /// Whether the host's run settings may be in the flags now.
     pub fn set_rules_held(&self, held: bool) {
         self.rules_held.store(held, Ordering::Relaxed);
+    }
+
+    /// Whether the host's run settings may be in the flags now.
+    #[must_use]
+    pub fn rules_held(&self) -> bool {
+        self.rules_held.load(Ordering::Relaxed)
     }
 
     /// Whether a Start taken while linked waits for its run.

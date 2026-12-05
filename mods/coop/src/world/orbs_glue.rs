@@ -88,6 +88,10 @@ struct Spawn {
     scatter: f32,
 }
 
+/// Orb ids by the address of their instance here, stamped with the orb id.
+/// A newer orb can take an older one's address before the older entry goes.
+type OrbKeys = crate::ids::KeyMap<u16>;
+
 /// Per-session state.
 #[derive(Debug, Default)]
 #[allow(clippy::struct_excessive_bools)] // independent facts: looked up, crediting, applying, down
@@ -103,7 +107,7 @@ pub(super) struct OrbsGlue {
     scatter: Vec<f32>,
     /// Host: orb id -> (instance id, key, kind, `spawnScatter` factor).
     live: HashMap<u16, (Value, usize, u8, f32)>,
-    by_key: HashMap<usize, u16>,
+    by_key: OrbKeys,
     host: HostOrbs,
     /// Host: a partner's pickup being run: the collision hook leaves it alone.
     crediting: bool,
@@ -112,7 +116,7 @@ pub(super) struct OrbsGlue {
     spawns: HeldSpawns<Spawn>,
     collects: Vec<(u16, PeerId)>,
     copies: HashMap<u16, (Value, usize)>,
-    copy_keys: HashMap<usize, u16>,
+    copy_keys: OrbKeys,
     client: ClientOrbs,
     /// The shared pickups this game gets ([`SharedPickups`]).
     shared: SharedPickups,
@@ -275,7 +279,7 @@ impl WorldHooks {
             if st.orbs.crediting {
                 return;
             }
-            if let Some(orb_id) = st.orbs.by_key.remove(&key) {
+            if let Some(orb_id) = st.orbs.by_key.take(key).map(|(o, ())| o) {
                 let kind = st.orbs.live.remove(&orb_id).map(|(_, _, k, _)| k);
                 if let Some(m) = st.orbs.host.own(orb_id) {
                     st.orbs.out.push(m);
@@ -290,7 +294,7 @@ impl WorldHooks {
                 }
             }
         } else if role == ROLE_CLIENT
-            && let Some(orb_id) = st.orbs.copy_keys.remove(&key)
+            && let Some(orb_id) = st.orbs.copy_keys.take(key).map(|(o, ())| o)
         {
             st.orbs.copies.remove(&orb_id);
             st.orbs.shared.own(orb_id);
@@ -389,9 +393,9 @@ impl WorldHooks {
             let orb_id = st.orbs.next_id;
             if let Some((_, old_key, _, _)) = st.orbs.live.insert(orb_id, (id, key, kind, scatter))
             {
-                st.orbs.by_key.remove(&old_key);
+                st.orbs.by_key.remove(old_key, orb_id);
             }
-            st.orbs.by_key.insert(key, orb_id);
+            st.orbs.by_key.insert(key, orb_id, ());
             st.orbs.host.spawned(orb_id, kind);
             st.orbs.out.push(Message::OrbSpawn {
                 orb_id,
@@ -406,13 +410,14 @@ impl WorldHooks {
                 scatter,
             });
         }
-        for m in inbox {
-            let Message::OrbCollect { orb_id, peer } = *m else {
-                continue;
-            };
-            if peer == PeerId::HOST {
-                continue;
-            }
+        // Partners' collects: held while frozen, credited once it runs.
+        let due = {
+            let mut st = self.lock();
+            let due = st.orbs.host.collects.take(frozen, inbox);
+            st.orbs.out.extend(due.refused);
+            due.credit
+        };
+        for (orb_id, peer) in due {
             let (verdict, kind) = {
                 let mut st = self.lock();
                 (
@@ -458,7 +463,7 @@ impl WorldHooks {
                 if self.presence(call, &id) == super::Presence::Gone {
                     let mut st = self.lock();
                     if let Some((_, key, _, _)) = st.orbs.live.remove(&orb_id) {
-                        st.orbs.by_key.remove(&key);
+                        st.orbs.by_key.remove(key, orb_id);
                     }
                     st.orbs.host.gone(orb_id);
                     st.orbs.out.push(Message::OrbCollect {
@@ -535,7 +540,7 @@ impl WorldHooks {
             let mut st = self.lock();
             let e = st.orbs.live.remove(&orb_id);
             if let Some((_, key, _, _)) = &e {
-                st.orbs.by_key.remove(key);
+                st.orbs.by_key.remove(*key, orb_id);
             }
             e
         };
@@ -652,7 +657,7 @@ impl WorldHooks {
                 let mut st = self.lock();
                 let c = st.orbs.copies.remove(&orb_id);
                 if let Some((_, key)) = &c {
-                    st.orbs.copy_keys.remove(key);
+                    st.orbs.copy_keys.remove(*key, orb_id);
                 }
                 c
             };
@@ -716,7 +721,7 @@ impl WorldHooks {
             if let (Some(id), Some(k)) = (made, key) {
                 let mut st = self.lock();
                 st.orbs.copies.insert(s.orb_id, (id, k));
-                st.orbs.copy_keys.insert(k, s.orb_id);
+                st.orbs.copy_keys.insert(k, s.orb_id, ());
             }
         }
         // Copies gone by themselves (run out here first).
@@ -732,7 +737,7 @@ impl WorldHooks {
                 if self.presence(call, &id) == super::Presence::Gone {
                     let mut st = self.lock();
                     if let Some((_, key)) = st.orbs.copies.remove(&orb_id) {
-                        st.orbs.copy_keys.remove(&key);
+                        st.orbs.copy_keys.remove(key, orb_id);
                     }
                 }
             }
@@ -826,6 +831,20 @@ fn read_orb(call: &Call<'_>, id: &Value) -> Option<OrbRead> {
 mod tests {
     use super::*;
     use crate::world::lifecycle::{LifeInput, Lifecycle, Loss, Transition};
+
+    /// An older orb going leaves the entry of a newer orb made at its address.
+    #[test]
+    fn an_older_orb_going_leaves_a_newer_orbs_entry_at_its_address() {
+        const K: usize = 0x5000;
+        let mut keys = OrbKeys::default();
+        keys.insert(K, 10, ());
+        keys.insert(K, 20, ());
+        keys.remove(K, 10);
+        assert_eq!(keys.take(K), Some((20, ())), "K still gives 20");
+        keys.insert(K, 30, ());
+        keys.remove(K, 30);
+        assert_eq!(keys.take(K), None, "its own entry goes");
+    }
 
     /// The host's lost-link notice opens the resync window although the
     /// session, unlinked, no longer says this game hosts.

@@ -23,8 +23,8 @@
 //! The hooks of [`crate::wild`]: before and after `oUpgrade_Create_0`,
 //! `setRerolls`, `initializeLoadout` and `refreshWild`,
 //! `gameModWildMetamorphosis` reads as this player chose, then the run's
-//! value is put back. [`restore_pending`] puts it back if an after-hook never
-//! ran.
+//! value is put back. [`restore_pending`] (the frame boundary,
+//! `crate::hook_safety`) puts it back if an after-hook never ran.
 
 #![forbid(unsafe_code)]
 
@@ -115,7 +115,7 @@ fn put_back(call: &Call<'_>, flag: Option<Variable>, old: Value) {
     }
 }
 
-/// Put back a value an after-hook did not (run and menu ticks).
+/// Put back a value an after-hook did not (at the frame boundary).
 pub(crate) fn restore_pending(call: &Call<'_>, s: &Shared) {
     if let Some(old) = s.wild.take() {
         log::warn!(

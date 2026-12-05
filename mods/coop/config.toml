@@ -68,6 +68,16 @@ partner_tint = "off"
 show_names = false
 show_marker = false
 
+# Your partner's shots, constructs and effects drawn fainter on your screen,
+# in percent: 0 = as they are, 35 = drawn at 65 %, 60 = drawn at 40 %. Their
+# ship stays as it is. Your own setting only; the co-op page sets it too.
+# options: 0, 35, 60
+partner_fade = 60
+# true: the fade is full close to your ship and gone further away (about a
+# fifth and two fifths of the screen's height from it). false: the same
+# everywhere.
+partner_fade_near = true
+
 # Your partner's sounds on your screen, as a share of normal volume. 0 = none
 # (and their game sends none). Your own setting only.
 partner_sound_volume = 0.5

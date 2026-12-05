@@ -605,7 +605,7 @@ pub enum Message {
     },
     /// Wire tag 50. A joining game's area effects on enemies (Temporal slow,
     /// Vortex pull); the host repeats the calls round its avatar.
-    /// Unreliable, newest wins.
+    /// Unreliable, newest wins per part ([`AreaState::split`]).
     AreaState(AreaState),
     /// Wire tag 51. Host: enemy shots born this frame (shared enemy shots,
     /// see [`crate::shots`]). Reliable.
@@ -896,6 +896,50 @@ pub struct AreaState {
     pub values: Vec<f32>,
     /// Where this frame's calls were made from (none: nothing acts).
     pub centers: Vec<AreaCenter>,
+    /// This part (from 0) and the state's number of parts; each part carries
+    /// the values.
+    pub part: u8,
+    pub parts: u8,
+}
+
+impl AreaState {
+    /// Largest encoded size of one [`AreaCenter`].
+    pub const CENTER_BYTES: usize = 14;
+
+    /// One state in parts that each encode within [`MAX_MESSAGE`], centres in
+    /// order. No centres gives one empty part. At most 255 parts; centres past
+    /// them are left out.
+    #[must_use]
+    pub fn split(
+        peer: PeerId,
+        time_ms: u32,
+        names: u32,
+        values: &[f32],
+        centers: &[AreaCenter],
+    ) -> Vec<Self> {
+        // Tag, varint fields, lengths, part numbers and the values.
+        let fixed = 2 + 1 + 5 + 5 + 3 + 3 + 1 + 1 + 4 * values.len();
+        let room = (MAX_MESSAGE.saturating_sub(fixed) / Self::CENTER_BYTES).max(1);
+        let chunks: Vec<&[AreaCenter]> = if centers.is_empty() {
+            vec![&[]]
+        } else {
+            centers.chunks(room).take(usize::from(u8::MAX)).collect()
+        };
+        let parts = u8::try_from(chunks.len()).unwrap_or(u8::MAX);
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| Self {
+                peer,
+                time_ms,
+                names,
+                values: values.to_vec(),
+                centers: c.to_vec(),
+                part: u8::try_from(i).unwrap_or(u8::MAX),
+                parts,
+            })
+            .collect()
+    }
 }
 
 /// One call's centre, from the sender's ship (room pixels), and whether the
@@ -1560,18 +1604,19 @@ impl fmt::Display for MsgError {
 impl std::error::Error for MsgError {}
 
 impl Message {
-    /// The channel this message must travel on.
+    /// The channel this message must travel on. Every variant is named, so a
+    /// new message does not compile until it has a channel.
     #[must_use]
+    #[warn(clippy::wildcard_enum_match_arm)]
     pub fn channel(&self) -> Channel {
+        use crate::mirror::MirrorDraw;
         match self {
             Self::PlayerState(_)
             | Self::EnemySnapshot(_)
             | Self::EnemySnapshotFine(_)
             | Self::MirrorFrame(_)
             | Self::MirrorDraw(
-                crate::mirror::MirrorDraw::Vars { .. }
-                | crate::mirror::MirrorDraw::Ticks { .. }
-                | crate::mirror::MirrorDraw::Edits { .. },
+                MirrorDraw::Vars { .. } | MirrorDraw::Ticks { .. } | MirrorDraw::Edits { .. },
             )
             | Self::DamageReport(_)
             | Self::Status(_)
@@ -1581,30 +1626,167 @@ impl Message {
             | Self::AreaState(_)
             | Self::ReportDigest(_)
             | Self::RulesState(_) => Channel::Unreliable,
-            _ => Channel::Reliable,
+            Self::Hello(_)
+            | Self::Welcome { .. }
+            | Self::Retired4
+            | Self::Despawn { .. }
+            | Self::Damage { .. }
+            | Self::OrbSpawn { .. }
+            | Self::OrbCollect { .. }
+            | Self::XpState { .. }
+            | Self::Pause { .. }
+            | Self::Unpause { .. }
+            | Self::UpgradeOpen { .. }
+            | Self::UpgradeDone { .. }
+            | Self::Downed { .. }
+            | Self::Respawned { .. }
+            | Self::WaveState { .. }
+            | Self::RunStart { .. }
+            | Self::Go { .. }
+            | Self::RunRefused { .. }
+            | Self::PlayerLook(_)
+            | Self::EnemySpawn(_)
+            | Self::WorldResync { .. }
+            | Self::PlayerColor { .. }
+            | Self::EnemyLook { .. }
+            | Self::SpawnMarker(_)
+            | Self::GameOver
+            | Self::Retired27
+            | Self::Retired28
+            | Self::StateNames(_)
+            | Self::InstanceStateIx(_)
+            | Self::MirrorLooks(_)
+            | Self::MirrorLeaders(_)
+            | Self::MirrorDraw(
+                MirrorDraw::Drawn { .. } | MirrorDraw::Names { .. } | MirrorDraw::Reads { .. },
+            )
+            | Self::KillRefused { .. }
+            | Self::ReportInfo(_)
+            | Self::ReportMark(_)
+            | Self::ReportTransfer(_)
+            | Self::WorldCall(_)
+            | Self::Asleep { .. }
+            | Self::WorldInputs(_)
+            | Self::ScoreState { .. }
+            | Self::ShotFire(_)
+            | Self::ShotGone(_)
+            | Self::ShotState(_)
+            | Self::ShotSteer(_)
+            | Self::SingularityEntered(_)
+            | Self::SingularityCatch(_)
+            | Self::AimThings(_)
+            | Self::CoverState(_)
+            | Self::SessionSettings { .. }
+            | Self::RunLeft { .. }
+            | Self::RunRules { .. }
+            | Self::LitStates(_)
+            | Self::LureState(_)
+            | Self::Retired64
+            | Self::PickupShared { .. }
+            | Self::OnDeath(_)
+            | Self::Ready { .. }
+            | Self::UpgradeChoosing { .. }
+            | Self::StartCount { .. } => Channel::Reliable,
         }
     }
 
     /// For unreliable messages, the stream they belong to: a newer packet on the
-    /// same stream makes older arrivals stale.
+    /// same stream makes older arrivals stale. Every variant is named, as in
+    /// [`Self::channel`].
     #[must_use]
+    #[warn(clippy::wildcard_enum_match_arm)]
     pub fn stream(&self) -> Option<u16> {
+        use crate::mirror::MirrorDraw;
         match self {
             Self::PlayerState(p) => Some(0x100 | u16::from(p.peer.0)),
             Self::EnemySnapshot(s) => Some(0x200 | u16::from(s.part)),
             // The same stream as the coarse form: either supersedes the other.
             Self::EnemySnapshotFine(s) => Some(0x200 | u16::from(s.part)),
             Self::MirrorFrame(f) => Some(0x8000 | (u16::from(f.peer.0) << 8) | u16::from(f.part)),
-            Self::MirrorDraw(crate::mirror::MirrorDraw::Vars { peer, part, .. }) => {
+            Self::MirrorDraw(MirrorDraw::Vars { peer, part, .. }) => {
                 Some(0xC000 | (u16::from(peer.0) << 8) | u16::from(*part))
             }
-            // `Ticks` and `Edits` have no stream: the viewer orders them itself.
             Self::PlayerLookFrame(f) => Some(0x300 | u16::from(f.peer.0)),
             Self::WorldView(_) => Some(0x500),
-            Self::AreaState(a) => Some(0x600 | u16::from(a.peer.0)),
+            // A stream per part: one send's parts do not supersede each other.
+            Self::AreaState(a) => {
+                Some(0x4000 | (u16::from(a.peer.0) << 8) | u16::from(a.part))
+            }
             Self::ReportDigest(d) => Some(0x400 | u16::from(d.peer.0)),
             Self::RulesState(r) => Some(0x700 | u16::from(r.peer.0)),
-            _ => None,
+            // `Ticks` and `Edits` have no stream: the viewer orders them
+            // itself.
+            Self::MirrorDraw(
+                MirrorDraw::Ticks { .. }
+                | MirrorDraw::Edits { .. }
+                // Reliable, as below.
+                | MirrorDraw::Drawn { .. }
+                | MirrorDraw::Names { .. }
+                | MirrorDraw::Reads { .. },
+            )
+            // Cumulative (damage, status): any order will do.
+            | Self::DamageReport(_)
+            | Self::DamageAck(_)
+            | Self::Status(_)
+            // Reliable: in order, exactly once.
+            | Self::Hello(_)
+            | Self::Welcome { .. }
+            | Self::Retired4
+            | Self::Despawn { .. }
+            | Self::Damage { .. }
+            | Self::OrbSpawn { .. }
+            | Self::OrbCollect { .. }
+            | Self::XpState { .. }
+            | Self::Pause { .. }
+            | Self::Unpause { .. }
+            | Self::UpgradeOpen { .. }
+            | Self::UpgradeDone { .. }
+            | Self::Downed { .. }
+            | Self::Respawned { .. }
+            | Self::WaveState { .. }
+            | Self::RunStart { .. }
+            | Self::Go { .. }
+            | Self::RunRefused { .. }
+            | Self::PlayerLook(_)
+            | Self::EnemySpawn(_)
+            | Self::WorldResync { .. }
+            | Self::PlayerColor { .. }
+            | Self::EnemyLook { .. }
+            | Self::SpawnMarker(_)
+            | Self::GameOver
+            | Self::Retired27
+            | Self::Retired28
+            | Self::StateNames(_)
+            | Self::InstanceStateIx(_)
+            | Self::MirrorLooks(_)
+            | Self::MirrorLeaders(_)
+            | Self::KillRefused { .. }
+            | Self::ReportInfo(_)
+            | Self::ReportMark(_)
+            | Self::ReportTransfer(_)
+            | Self::WorldCall(_)
+            | Self::Asleep { .. }
+            | Self::WorldInputs(_)
+            | Self::ScoreState { .. }
+            | Self::ShotFire(_)
+            | Self::ShotGone(_)
+            | Self::ShotState(_)
+            | Self::ShotSteer(_)
+            | Self::SingularityEntered(_)
+            | Self::SingularityCatch(_)
+            | Self::AimThings(_)
+            | Self::CoverState(_)
+            | Self::SessionSettings { .. }
+            | Self::RunLeft { .. }
+            | Self::RunRules { .. }
+            | Self::LitStates(_)
+            | Self::LureState(_)
+            | Self::Retired64
+            | Self::PickupShared { .. }
+            | Self::OnDeath(_)
+            | Self::Ready { .. }
+            | Self::UpgradeChoosing { .. }
+            | Self::StartCount { .. } => None,
         }
     }
 
@@ -1632,392 +1814,7 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn enemy(i: u16) -> EnemyState {
-        EnemyState {
-            seg: 0,
-            net_id: i,
-            x: f32::from(i) * 3.25 - 100.0,
-            y: 540.5,
-            angle: f32::from(i % 360),
-            hull_frac: 0.5,
-            target: if i.is_multiple_of(2) {
-                Some(PeerId(1))
-            } else {
-                None
-            },
-        }
-    }
-
-    #[allow(clippy::too_many_lines)] // one entry per message type
-    fn all_messages() -> Vec<Message> {
-        let p = PeerId(1);
-        vec![
-            Message::Asleep {
-                net_id: 7,
-                asleep: true,
-            },
-            Message::WorldInputs(WorldView {
-                time_ms: 5,
-                names: 9,
-                values: vec![0.25],
-            }),
-            Message::ScoreState {
-                score: 12_480.0,
-                verifier: 7.0,
-                modulus: 13.0,
-                boss_kills: 3.0,
-                star_eater_kills: 1.0,
-            },
-            Message::AreaState(AreaState {
-                peer: p,
-                time_ms: 11,
-                names: 0x1234,
-                values: vec![6.0, 1.0, 0.35],
-                centers: vec![
-                    AreaCenter {
-                        dx: 0.0,
-                        dy: 0.0,
-                        turret: false,
-                        kind: 0,
-                        scale: 0.0,
-                    },
-                    AreaCenter {
-                        dx: -40.5,
-                        dy: 12.0,
-                        turret: true,
-                        kind: 1,
-                        scale: 0.75,
-                    },
-                ],
-            }),
-            Message::ShotFire(crate::shots::ShotFire {
-                shots: vec![crate::shots::FiredShot {
-                    id: 70_000,
-                    object: 762,
-                    time_ms: 12_345,
-                    vars: vec![(3, StateValue::Whole(5)), (4, StateValue::Instance(9))],
-                    builtins: vec![(9, StateValue::Real(100.25))],
-                    alarms: vec![(0, 12)],
-                    target: Some(PeerId(1)),
-                    steer: crate::shots::steer::PLAYER,
-                    places: vec![(4, 402, 100.5, -20.0)],
-                    place_fills: vec![(0, 7, StateValue::Real(55.0))],
-                    replaces: true,
-                    links: vec![(5, 70_001)],
-                }],
-            }),
-            Message::ShotGone(crate::shots::ShotGone {
-                ends: vec![crate::shots::ShotEnd {
-                    id: 70_000,
-                    time_ms: 12_400,
-                    cause: crate::shots::cause::PLAYER,
-                }],
-            }),
-            Message::ShotState(crate::shots::ShotState {
-                id: 70_000,
-                time_ms: 12_500,
-                vars: vec![(3, StateValue::Real32(2.5))],
-                builtins: Vec::new(),
-                alarms: Vec::new(),
-            }),
-            Message::ShotSteer(crate::shots::ShotSteer {
-                changes: vec![crate::shots::SteerChange {
-                    id: 70_000,
-                    time_ms: 12_600,
-                    steer: crate::shots::steer::WORLD,
-                }],
-            }),
-            Message::SingularityEntered(SingularityEntry {
-                by: PeerId(1),
-                x: 1200.5,
-                y: -40.25,
-                hull: 0.162,
-                shield: 0.5,
-                time_ms: 172_500,
-            }),
-            Message::SingularityCatch(SingularityEntry {
-                by: PeerId::HOST,
-                x: 10.0,
-                y: 20.0,
-                hull: 1.0,
-                shield: 0.162,
-                time_ms: 4,
-            }),
-            Message::CoverState(CoverState {
-                peer: PeerId(1),
-                shield_up: true,
-                shielded_drones: false,
-                arc_barrier: true,
-            }),
-            Message::LureState(LureState {
-                peer: PeerId(1),
-                decoy_signal: true,
-                cloaked: false,
-                tactical_beacon: false,
-            }),
-            Message::LitStates(LitStates {
-                time_ms: 12_800,
-                items: vec![LitItem {
-                    net_id: 311,
-                    red: 1000,
-                    white: 250,
-                    flash: true,
-                }],
-            }),
-            Message::AimThings(crate::shots::AimThings {
-                changes: vec![crate::shots::AimChange {
-                    subject: crate::shots::AimSubject::Enemy(41),
-                    time_ms: 12_700,
-                    thing: Some(crate::shots::ThingRef {
-                        owner: PeerId(0),
-                        key: 513,
-                    }),
-                }],
-            }),
-            Message::SessionSettings {
-                health_mult: 1.8,
-                damage_mult: 1.0,
-                plays_on_s: 15.0,
-                respawn_s: 45.0,
-            },
-            Message::RunLeft { peer: p },
-            Message::RunRules {
-                start: true,
-                mods: 0b0000_0100_0010,
-                daily: Some(DailyPick {
-                    choice: 7,
-                    modifier: 3,
-                    modifier2: -1,
-                    name: "Boss Rush".into(),
-                }),
-                on_loadout: true,
-            },
-            Message::RunRules {
-                start: false,
-                mods: 0,
-                daily: None,
-                on_loadout: false,
-            },
-            Message::PickupShared {
-                orb_id: 513,
-                kind: 8,
-                by: p,
-            },
-            Message::OnDeath(OnDeathMsg::Has { peer: p, parts: 3 }),
-            Message::OnDeath(OnDeathMsg::Given {
-                net_id: 65_000,
-                by: p,
-                part: 1,
-                argc: 4,
-                args: [12.0, -0.025, 0.25, 8.0],
-            }),
-            Message::Ready { ready: true },
-            Message::Ready { ready: false },
-            Message::StartCount {
-                round: 7,
-                step: StartStep::Begin,
-            },
-            Message::StartCount {
-                round: 65_535,
-                step: StartStep::Ack,
-            },
-            Message::RulesState(RulesState {
-                peer: p,
-                seq: 70_000,
-                ack: 69_999,
-                link: 65_000,
-                echo: 3,
-                flags: RulesState::HOLD | RulesState::DOWN,
-                holders: 3,
-                round: 4,
-                done: 1,
-                chosen: 4,
-                released: 3,
-                downs: vec![(p, 12_000), (PeerId::HOST, 0)],
-            }),
-            Message::MirrorLeaders(crate::mirror::MirrorLeaders {
-                peer: p,
-                leaders: vec![crate::mirror::MirrorLeader::new(3, Some(9), 1.5, -2.0)],
-                time_ms: 77,
-            }),
-            Message::WorldView(WorldView {
-                time_ms: 9,
-                names: 0xABCD,
-                values: vec![1.25, -1.0, 16_777_215.0],
-            }),
-            Message::WorldCall(WorldCall {
-                time_ms: 9,
-                script: "gml_Script_changeColors".into(),
-                args: vec![
-                    StateValue::Real(3.0),
-                    StateValue::Bool(true),
-                    StateValue::Undefined,
-                ],
-            }),
-            Message::PlayerLookFrame(PlayerLookFrame {
-                peer: p,
-                time_ms: 7,
-                xscale: 1.0,
-                yscale: 1.0,
-                blend: 0xFF_FFFF,
-                alpha: 64,
-            }),
-            Message::Hello(Hello {
-                mod_version: 3,
-                build: "1.2.38.4".into(),
-                name: "Sam".into(),
-            }),
-            Message::Welcome { peer: p, peers: 2 },
-            Message::PlayerState(PlayerState {
-                seg: 0,
-                peer: p,
-                time_ms: 99_999,
-                x: 1.5,
-                y: -2.25,
-                vx: 100.0,
-                vy: -3.0,
-                angle: 271.0,
-                sprite: 512,
-                frame: 3,
-                firing: true,
-                hull: 77.5,
-                downed: false,
-            }),
-            Message::EnemySnapshot(EnemySnapshot {
-                time_ms: 1234,
-                part: 1,
-                parts: 2,
-                enemies: (0..5).map(|i| enemy(i).quantized()).collect(),
-            }),
-            Message::Despawn {
-                net_id: 7,
-                cause: DespawnCause::Killed { by: Some(p) },
-            },
-            Message::Despawn {
-                net_id: 8,
-                cause: DespawnCause::Removed,
-            },
-            Message::Damage {
-                net_id: 7,
-                amount: 12.5,
-                by: p,
-            },
-            Message::OrbSpawn {
-                orb_id: 3,
-                kind: 1,
-                x: 5.0,
-                y: 6.0,
-                value: 2.0,
-                hs: 1.5,
-                vs: -0.5,
-                life: 600.0,
-                held: 0.0,
-                scatter: 2.0,
-            },
-            Message::OrbCollect { orb_id: 3, peer: p },
-            Message::DamageReport(DamageReport {
-                by: p,
-                entries: vec![
-                    DamageEntry {
-                        net_id: 7,
-                        total: 120.5,
-                        claim: 0,
-                    },
-                    DamageEntry {
-                        net_id: 900,
-                        total: 3.0,
-                        claim: 2,
-                    },
-                ],
-            }),
-            Message::DamageAck(DamageAck {
-                peer: p,
-                frame: 77,
-                entries: vec![AckEntry {
-                    net_id: 7,
-                    applied: 100.0,
-                    hull: 20.5,
-                    judged: 1,
-                }],
-            }),
-            Message::KillRefused {
-                net_id: 900,
-                peer: p,
-                hull: 4.0,
-                claim: 2,
-            },
-            Message::XpState {
-                xp: 1234.5,
-                level: 9,
-            },
-            Message::Pause { by: p },
-            Message::Unpause { by: p },
-            Message::UpgradeOpen { round: 4 },
-            Message::UpgradeDone {
-                peer: p,
-                round: 4,
-                count: true,
-            },
-            Message::Downed {
-                peer: p,
-                respawn_ms: 45_000,
-            },
-            Message::Respawned { peer: p },
-            Message::WaveState {
-                wave: 12,
-                next_wave_ms: 20_000,
-            },
-            Message::RunStart {
-                peer: p,
-                mode: 0xABCD,
-            },
-            Message::Go { start_ms: 777 },
-            Message::RunRefused { peer: p },
-            Message::PlayerLook(PlayerLook {
-                peer: p,
-                xscale: 1.25,
-                yscale: -1.0,
-                blend: 0x00FF_FFFF,
-                alpha: 0.5,
-                visible: true,
-                cloaked: false,
-                hull_max: 120.0,
-            }),
-            Message::EnemySpawn(EnemySpawn {
-                net_id: 65_535,
-                object: 0x325,
-                x: -12.5,
-                y: 4000.25,
-                angle: 359.5,
-                hull: 30.0,
-                hull_max: 45.0,
-                flags: EnemySpawn::DEPENDENCY,
-            }),
-            Message::WorldResync { enemies: 140 },
-            Message::PlayerColor {
-                peer: p,
-                color: Some(0x00DC_3CFF),
-            },
-            Message::PlayerColor {
-                peer: PeerId::HOST,
-                color: None,
-            },
-            Message::EnemyLook {
-                net_id: 900,
-                image_index: 3.0,
-            },
-            Message::SpawnMarker(SpawnMarker {
-                kind: SpawnMarker::PORTAL,
-                x: -65.0,
-                y: 1300.5,
-                scale: 0.75,
-                object: 0x325,
-                rarity: 1.0,
-            }),
-            Message::GameOver,
-        ]
-    }
+    use crate::exemplars::{all_messages, enemy};
 
     #[test]
     #[allow(clippy::too_many_lines)] // one assertion per wire tag
@@ -2175,7 +1972,9 @@ mod tests {
                 time_ms: 0,
                 names: 0,
                 values: Vec::new(),
-                centers: Vec::new()
+                centers: Vec::new(),
+                part: 0,
+                parts: 1
             })),
             50
         );
@@ -2580,6 +2379,26 @@ mod tests {
         assert!(n <= 32, "{n} bytes");
     }
 
+    /// Every wire tag, retired ones included, has an exemplar in
+    /// `all_messages`.
+    #[test]
+    fn every_variant_has_an_exemplar() {
+        let known = |t: u8| {
+            matches!(
+                postcard::from_bytes::<Message>(&[t]),
+                Ok(_) | Err(postcard::Error::DeserializeUnexpectedEnd)
+            )
+        };
+        let count = (0..=u8::MAX).find(|&t| !known(t)).unwrap();
+        assert!(count > 70, "{count} variants");
+        let tags: std::collections::BTreeSet<u8> = all_messages()
+            .iter()
+            .map(|m| m.encode().unwrap()[0])
+            .collect();
+        let missing: Vec<u8> = (0..count).filter(|t| !tags.contains(t)).collect();
+        assert!(missing.is_empty(), "no exemplar for wire tags {missing:?}");
+    }
+
     #[test]
     fn every_message_round_trips() {
         for m in all_messages() {
@@ -2692,8 +2511,44 @@ mod tests {
         assert!(empty[0].enemies.is_empty());
     }
 
+    /// A large area state splits into parts that each fit a datagram, every
+    /// centre once and in order. No centres gives one empty part.
+    #[test]
+    fn area_state_split_respects_the_size_cap() {
+        let centers: Vec<AreaCenter> = (0..256u16)
+            .map(|i| AreaCenter {
+                dx: f32::from(i) * -1.5,
+                dy: f32::from(i),
+                turret: i % 2 == 0,
+                kind: u8::from(i > 200),
+                scale: 0.5,
+            })
+            .collect();
+        let values = vec![f32::MAX; 14];
+        let parts = AreaState::split(PeerId(3), u32::MAX, u32::MAX, &values, &centers);
+        assert_eq!(parts.len(), 4, "about 78 centres a datagram");
+        let mut seen = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            assert_eq!(
+                (usize::from(p.part), usize::from(p.parts)),
+                (i, parts.len())
+            );
+            assert_eq!(p.values, values, "each part with the values");
+            let n = Message::AreaState(p.clone()).encode().unwrap().len();
+            assert!(n <= MAX_MESSAGE, "part {i} is {n} bytes");
+            seen.extend(p.centers.iter().copied());
+        }
+        assert_eq!(seen, centers);
+        let one = AreaState::split(PeerId(1), 5, 6, &values, &centers[..3]);
+        assert_eq!((one.len(), one[0].parts, one[0].centers.len()), (1, 1, 3));
+        let stop = AreaState::split(PeerId(1), 5, 6, &values, &[]);
+        assert_eq!((stop.len(), stop[0].parts), (1, 1));
+        assert!(stop[0].centers.is_empty());
+    }
+
     #[test]
     fn channels_and_streams() {
+        use crate::mirror::MirrorDraw;
         for m in all_messages() {
             let streamed = matches!(
                 m,
@@ -2701,18 +2556,85 @@ mod tests {
                     | Message::EnemySnapshot(_)
                     | Message::EnemySnapshotFine(_)
                     | Message::MirrorFrame(_)
+                    | Message::MirrorDraw(MirrorDraw::Vars { .. })
                     | Message::PlayerLookFrame(_)
                     | Message::WorldView(_)
                     | Message::AreaState(_)
+                    | Message::ReportDigest(_)
                     | Message::RulesState(_)
             );
-            // Damage reports and acks are cumulative: any order will do.
-            let unreliable =
-                streamed || matches!(m, Message::DamageReport(_) | Message::DamageAck(_));
-            assert_eq!(m.channel() == Channel::Unreliable, unreliable);
-            assert_eq!(m.stream().is_some(), streamed);
+            // Damage, status and draw ticks are cumulative or time-ordered: any
+            // order will do.
+            let unreliable = streamed
+                || matches!(
+                    m,
+                    Message::DamageReport(_)
+                        | Message::DamageAck(_)
+                        | Message::Status(_)
+                        | Message::MirrorDraw(MirrorDraw::Ticks { .. } | MirrorDraw::Edits { .. })
+                );
+            assert_eq!(m.channel() == Channel::Unreliable, unreliable, "{m:?}");
+            assert_eq!(m.stream().is_some(), streamed, "{m:?}");
         }
         assert_eq!(PeerId::HOST.to_string(), "P1");
+    }
+
+    /// Two messages share a stream only when one may supersede the other: a
+    /// stream id belongs to one kind, one peer and one part, for every peer and
+    /// part.
+    #[test]
+    fn a_stream_is_one_kinds_one_peers_one_parts() {
+        use std::collections::HashMap;
+
+        use crate::mirror::MirrorDraw;
+        // The kinds that supersede each other share a name.
+        let kind = |m: &Message| match m {
+            Message::EnemySnapshot(_) | Message::EnemySnapshotFine(_) => "snapshot",
+            Message::PlayerState(_) => "player",
+            Message::MirrorFrame(_) => "mirror frame",
+            Message::MirrorDraw(_) => "mirror vars",
+            Message::PlayerLookFrame(_) => "look",
+            Message::WorldView(_) => "view",
+            Message::AreaState(_) => "area",
+            Message::ReportDigest(_) => "digest",
+            Message::RulesState(_) => "rules",
+            _ => "other",
+        };
+        let mut owner: HashMap<u16, (&str, u8, u8)> = HashMap::new();
+        for m in all_messages().into_iter().filter(|m| m.stream().is_some()) {
+            for peer in 0..=PeerId::MAX {
+                for part in 0..=u8::MAX {
+                    let mut v = m.clone();
+                    // What a stream is per: the peer, the part, or both.
+                    let (by_peer, by_part) = match &mut v {
+                        Message::PlayerState(p) => (Some(&mut p.peer), None),
+                        Message::EnemySnapshot(s) => (None, Some(&mut s.part)),
+                        Message::EnemySnapshotFine(s) => (None, Some(&mut s.part)),
+                        Message::MirrorFrame(f) => (Some(&mut f.peer), Some(&mut f.part)),
+                        Message::MirrorDraw(MirrorDraw::Vars { peer, part, .. }) => {
+                            (Some(peer), Some(part))
+                        }
+                        Message::PlayerLookFrame(f) => (Some(&mut f.peer), None),
+                        Message::AreaState(a) => (Some(&mut a.peer), Some(&mut a.part)),
+                        Message::ReportDigest(d) => (Some(&mut d.peer), None),
+                        Message::RulesState(r) => (Some(&mut r.peer), None),
+                        _ => (None, None),
+                    };
+                    let peer = by_peer.map_or(0, |p| {
+                        *p = PeerId(peer);
+                        peer
+                    });
+                    let part = by_part.map_or(0, |q| {
+                        *q = part;
+                        part
+                    });
+                    let Some(stream) = v.stream() else { continue };
+                    let me = (kind(&v), peer, part);
+                    let first = *owner.entry(stream).or_insert(me);
+                    assert_eq!(first, me, "stream {stream:#x}");
+                }
+            }
+        }
     }
 
     #[test]

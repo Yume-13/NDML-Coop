@@ -39,8 +39,23 @@
 //!
 //! What a shared shot's ending makes is the host's wherever it is ([`free`]):
 //! a joining game's copy of the shot is removed without its Destroy event.
+//!
+//! An effect whose own code later makes the attack ([`ANNOUNCERS`], such as
+//! the Dreadnought's lightning links) is the host's wherever it is drawn
+//! ([`host_wherever`]). Its other makes stay each game's own.
 
 #![forbid(unsafe_code)]
+
+/// Objects whose own events make an enemy attack, directly or through
+/// another of them. Each is the host's wherever it is drawn when a candidate
+/// maker makes it ([`host_wherever`]). Matched by ancestry.
+pub const ANNOUNCERS: [&str; 5] = [
+    "oCelestialBurstWarning",
+    "oDreadnoughtLightning",
+    "oHammerheadBlastSpawner",
+    "oHammerheadBurstWarning",
+    "oTriangleMineSpawner",
+];
 
 /// What an object is, for [`eligible`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -110,10 +125,11 @@ pub fn ending(shared_shot: bool, in_destroy: bool, own_player_site: bool) -> boo
 /// Whether a maker is of a shared shot's ending's lineage ([`Maker::kin`]):
 /// a shared instance that is no shot (`shared_non_shot`: an eligible object
 /// the host sent) and follows nothing; one that follows an enemy is a
-/// wind-up, whose makes keep the follow test.
+/// wind-up, whose makes keep the follow test. An announcer
+/// ([`ANNOUNCERS`]) is none.
 #[must_use]
-pub fn kin(shared_non_shot: bool, follows: bool) -> bool {
-    shared_non_shot && !follows
+pub fn kin(shared_non_shot: bool, follows: bool, announcer: bool) -> bool {
+    shared_non_shot && !follows && !announcer
 }
 
 /// Whether a candidate by `m` is the host's wherever it is: made by a
@@ -122,6 +138,13 @@ pub fn kin(shared_non_shot: bool, follows: bool) -> bool {
 #[must_use]
 pub fn free(m: Maker) -> bool {
     m.ending || m.kin
+}
+
+/// Whether a [`candidate`] by `m` is the host's wherever it is drawn:
+/// [`free`], or its object is an announcer (`announcer`, [`ANNOUNCERS`]).
+#[must_use]
+pub fn host_wherever(m: Maker, announcer: bool) -> bool {
+    candidate(m) && (free(m) || announcer)
 }
 
 /// What an instance's `leader` or `shooter` names.
@@ -274,9 +297,29 @@ pub fn end_unseen(in_destroy: bool, partner_kill: bool) -> bool {
     !in_destroy && !partner_kill
 }
 
+/// At the end of its birth frame, whether a wind-up candidate stays one: the
+/// host's wherever it is (`free`) or drawn on an enemy (`follows`), and not
+/// player-side by the mirror's rule (`player_side`). What the mirror counts
+/// as player-side is the mirror's alone.
+#[must_use]
+pub fn kept(free: bool, follows: bool, player_side: bool) -> bool {
+    !player_side && (free || follows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Player-side by the mirror's rule is never a wind-up. Otherwise a
+    /// candidate stays one when it is free or follows an enemy.
+    #[test]
+    fn what_the_mirror_counts_as_player_side_is_never_a_windup() {
+        assert!(!kept(false, true, true), "the mirror's alone");
+        assert!(!kept(true, true, true), "the mirror's, even when free");
+        assert!(kept(false, true, false));
+        assert!(kept(true, false, false));
+        assert!(!kept(false, false, false));
+    }
 
     const EFFECT: ObjectFacts = ObjectFacts {
         other: true,
@@ -357,9 +400,57 @@ mod tests {
         assert!(!ending(false, true, false));
         // The spawner the host sent places its warnings (no leader); a
         // charge warning on its enemy keeps the wind-up rule.
-        assert!(kin(true, false));
-        assert!(!kin(true, true));
-        assert!(!kin(false, false), "the joining copy's own, not shared");
+        assert!(kin(true, false, false));
+        assert!(!kin(true, true, false));
+        assert!(
+            !kin(false, false, false),
+            "the joining copy's own, not shared"
+        );
+    }
+
+    /// An effect that makes the attack is the host's wherever it is drawn,
+    /// and nothing else it makes rides the lineage.
+    #[test]
+    fn an_effect_that_makes_the_attack_is_the_host_s_wherever_it_is_drawn() {
+        let gun = Maker {
+            enemy: true,
+            ..Maker::default()
+        };
+        // The gun's link follows nothing: the host's by what it is.
+        assert!(!follows(&[Lead::Nothing, Lead::Nothing]));
+        assert!(host_wherever(gun, true));
+        assert!(!host_wherever(gun, false), "a placed flash stays its own");
+        // The next link, made by a shared link: an announcer has no lineage.
+        let shared_link = Maker {
+            windup: true,
+            kin: kin(true, false, true),
+            ..Maker::default()
+        };
+        assert!(!shared_link.kin);
+        assert!(host_wherever(shared_link, true), "the next link");
+        assert!(
+            !host_wherever(shared_link, false),
+            "its own particles: each game's own (the joining game's made link makes them)"
+        );
+        let dying = Maker {
+            enemy: true,
+            dying: true,
+            ..Maker::default()
+        };
+        assert!(!host_wherever(dying, true));
+        assert!(!host_wherever(
+            Maker {
+                set_up: true,
+                ..gun
+            },
+            true
+        ));
+        assert!(!host_wherever(Maker::default(), true));
+        let ending = Maker {
+            ending: true,
+            ..Maker::default()
+        };
+        assert!(host_wherever(ending, false) && host_wherever(ending, true));
     }
 
     #[test]

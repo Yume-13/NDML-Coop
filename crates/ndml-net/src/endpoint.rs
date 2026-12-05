@@ -305,6 +305,16 @@ pub struct Stats {
     pub beyond_window: u64,
 }
 
+impl Stats {
+    /// Counts one poll's sent datagrams.
+    fn sent_poll(&mut self, datagrams: &[Vec<u8>]) {
+        for dg in datagrams {
+            self.bytes_sent += dg.len() as u64;
+            self.packets_sent += 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Connecting { since: Duration },
@@ -1393,10 +1403,7 @@ impl<T: crate::transport::Transport> Endpoint<T> {
         c.ack_owed_since = None;
         c.recv_since_send = 0;
         let addr = c.addr;
-        for dg in &datagrams {
-            c.stats.bytes_sent += dg.len() as u64;
-            c.stats.packets_sent += 1;
-        }
+        c.stats.sent_poll(&datagrams);
         for dg in datagrams {
             self.send_datagram(now, addr, &dg)?;
         }
@@ -1448,6 +1455,16 @@ impl<T: crate::transport::Transport> Endpoint<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_polls_datagrams_are_counted() {
+        let mut s = Stats::default();
+        let sizes = [20usize, 100, 299, 300, 599, 600, 899, 900, 1139, 1140, 1200];
+        let datagrams: Vec<Vec<u8>> = sizes.iter().map(|&n| vec![0; n]).collect();
+        s.sent_poll(&datagrams);
+        assert_eq!(s.packets_sent, 11);
+        assert_eq!(s.bytes_sent, sizes.iter().sum::<usize>() as u64);
+    }
     use crate::conditioner::{Conditioner, Conditions};
     use crate::msg::{EnemySnapshot, EnemyState, PlayerState};
     use crate::transport::{LoopbackNet, LoopbackSocket, Transport};

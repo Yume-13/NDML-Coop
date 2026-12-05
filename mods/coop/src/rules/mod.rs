@@ -31,7 +31,8 @@
 //! * [`xp`], [`score`], [`orbs`]: the shared experience, score and pickups.
 //! * [`downed`]: what a down does to what follows the ship.
 //! * [`countdown`], [`protect`], [`banish`]: the 3, 2, 1 count, the respawn's
-//!   protection, and Last Stand banished in every co-op run.
+//!   protection, and the upgrades banished in every co-op run (Last Stand,
+//!   and the Challenger on the joining game).
 //!
 //! In short:
 //! * *Pause.* A player's pause pauses everyone; play resumes when everyone
@@ -59,4 +60,6 @@ pub mod settings;
 pub mod xp;
 
 pub use machine::Rules;
+/// The rules machine as the mod holds it.
+pub type Machine = Rules;
 pub use settings::RulesSettings;

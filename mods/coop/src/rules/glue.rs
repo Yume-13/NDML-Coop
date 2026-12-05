@@ -28,7 +28,8 @@
 //!
 //! On the held card (`Rules::frozen_unseen`) `oController.pause` reads 1
 //! only around `oPowers_Step_1` and `oPowers_Step_0`, which freezes `oPowers`
-//! without running or drawing the pause menu.
+//! without running or drawing the pause menu. The pick's follow-up timers
+//! ([`names::UPGRADE_FOLLOW_UPS`]) wait there too and run in play after it.
 
 #![forbid(unsafe_code)]
 
@@ -38,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use ndml_sdk::{Builtin, Call, Error, Instance, ModContext, Script, Value, Variable};
 
-use super::banish::{RunLatch, SESSION_BANISHED};
+use super::banish::{RunLatch, banished_here};
 use super::machine::{
     Action, Death, Observed, PauseCall, PlayerAct, PowersAct, RunCtx, UnpauseCall,
 };
@@ -46,6 +47,7 @@ use super::score::Score;
 use super::xp::XpRead;
 use crate::game::{self, call_b, info_once, num, truthy, warn_once};
 use crate::gate::GatePhase;
+use crate::hook_safety::fail_closed;
 use crate::names::{self, rules_fn, rules_obj, rules_var as rv};
 use crate::ui::run::{CountKind, SessionEvent};
 use crate::{Shared, net};
@@ -57,6 +59,8 @@ pub struct RulesHooks {
     own: AtomicBool,
     /// The rules are on for this run.
     active: AtomicBool,
+    /// This game's own `updateScore` calls are skipped.
+    skips_score: AtomicBool,
     /// The world is held frozen where the game cannot tell (the card after
     /// choosing): `oPowers`' steps see `oController.pause = 1`.
     frozen_unseen: AtomicBool,
@@ -95,6 +99,10 @@ pub struct RulesHooks {
     /// holds off for the call ([`fly_in`]).
     event_perform: Option<Builtin>,
     no_kaleidoscope: Option<Variable>,
+    /// A follow-up timer set again on the held card ([`follow_up_before`]).
+    alarm_set: Option<Builtin>,
+    /// The follow-ups that waited on the card and have not run yet.
+    follow_ups: Mutex<Vec<&'static str>>,
     /// The respawn's protected frames, watched from the fly-in's start
     /// (`protect`).
     respawn_watch: Mutex<Option<super::protect::Watch>>,
@@ -134,6 +142,7 @@ impl RulesHooks {
         Self {
             own: AtomicBool::new(false),
             active: AtomicBool::new(false),
+            skips_score: AtomicBool::new(false),
             frozen_unseen: AtomicBool::new(false),
             xp: v(rv::XP),
             max_exp: v(rv::MAX_EXP),
@@ -170,6 +179,8 @@ impl RulesHooks {
             kb_pressed: b(rules_fn::KEYBOARD_CHECK_PRESSED),
             event_perform: b(rules_fn::EVENT_PERFORM),
             no_kaleidoscope: v(rv::DISABLE_KALEIDOSCOPE),
+            alarm_set: b(rules_fn::ALARM_SET),
+            follow_ups: Mutex::new(Vec::new()),
             powers: Mutex::new((false, None)),
             controller: Mutex::new((false, None)),
             downed: super::downed::Downed::resolve(ctx),
@@ -188,7 +199,12 @@ impl RulesHooks {
     /// run is over.
     pub fn deactivate(&self) {
         self.active.store(false, Ordering::Relaxed);
+        self.skips_score.store(false, Ordering::Relaxed);
         self.frozen_unseen.store(false, Ordering::Relaxed);
+        self.follow_ups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.fade.store(0, Ordering::Relaxed);
         self.downed.end_run();
         self.banished
@@ -201,7 +217,12 @@ impl RulesHooks {
         self.own.load(Ordering::Relaxed)
     }
 
-    fn active(&self) -> bool {
+    /// At the frame boundary: true when [`own_call`]'s flag was left raised.
+    pub(crate) fn rest_own(&self) -> bool {
+        self.own.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }
 
@@ -268,26 +289,18 @@ pub(crate) fn own_call<T>(s: &Shared, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// Logged, and recorded with every hook the mod failed to register.
 fn hook_or_warn(name: &str, r: Result<(), Error>) {
     if let Err(e) = r {
         log::warn!("co-op rules: {name}: {e}; that rule is off");
+        crate::loadout_glue::note_failed(name);
     }
 }
 
 /// Register the session rules' hooks.
 pub(crate) fn register(ctx: &ModContext, shared: &Arc<Shared>) {
-    let c = Arc::clone(shared);
-    hook_or_warn(
-        names::HOOK_PRESS_PAUSE,
-        ctx.hook_before(names::HOOK_PRESS_PAUSE, move |call| pause_before(call, &c)),
-    );
-    let c = Arc::clone(shared);
-    hook_or_warn(
-        names::HOOK_PRESS_UNPAUSE,
-        ctx.hook_before(names::HOOK_PRESS_UNPAUSE, move |call| {
-            unpause_before(call, &c);
-        }),
-    );
+    // The vetoes fail closed, each guarded by its rule being on.
+    register_pause(ctx, shared);
     let (c1, c2) = (Arc::clone(shared), Arc::clone(shared));
     hook_or_warn(
         names::GOTO_UPGRADE,
@@ -317,7 +330,10 @@ pub(crate) fn register(ctx: &ModContext, shared: &Arc<Shared>) {
     hook_or_warn(
         names::LEAVE_UPGRADE_DEFERRED,
         ctx.hook_before(names::LEAVE_UPGRADE_DEFERRED, move |call| {
-            leave_before(call, &c);
+            let on = || c.rules.active();
+            fail_closed(call, names::LEAVE_UPGRADE_DEFERRED, on, |call| {
+                leave_before(call, &c);
+            });
         }),
     );
     let (c1, c2) = (Arc::clone(shared), Arc::clone(shared));
@@ -370,7 +386,35 @@ pub(crate) fn register(ctx: &ModContext, shared: &Arc<Shared>) {
     hook_or_warn(
         names::CHECK_DESTROY_PLAYER,
         ctx.hook_before(names::CHECK_DESTROY_PLAYER, move |call| {
-            death_before(call, &c);
+            let on = || c.rules.active();
+            fail_closed(call, names::CHECK_DESTROY_PLAYER, on, |call| {
+                death_before(call, &c);
+            });
+        }),
+    );
+}
+
+/// The shared pause's two vetoes, failing closed.
+fn register_pause(ctx: &ModContext, shared: &Arc<Shared>) {
+    let c = Arc::clone(shared);
+    hook_or_warn(
+        names::HOOK_PRESS_PAUSE,
+        ctx.hook_before(names::HOOK_PRESS_PAUSE, move |call| {
+            let on = || c.rules.active();
+            fail_closed(call, names::HOOK_PRESS_PAUSE, on, |call| {
+                pause_before(call, &c);
+            });
+        }),
+    );
+    let c = Arc::clone(shared);
+    hook_or_warn(
+        names::HOOK_PRESS_UNPAUSE,
+        ctx.hook_before(names::HOOK_PRESS_UNPAUSE, move |call| {
+            // The gate, the link wait and the rules hold only a co-op run.
+            let on = || c.flags.save_protect();
+            fail_closed(call, names::HOOK_PRESS_UNPAUSE, on, |call| {
+                unpause_before(call, &c);
+            });
         }),
     );
 }
@@ -547,8 +591,8 @@ fn lift_after(call: &Call<'_>, s: &Shared, saved: Option<f64>) {
 /// 20). Picks, Esc, rerolls and banishes wait for them.
 pub const FADE_STEPS: u32 = 60;
 
-/// The held card's freeze of `oPowers` (`freeze_before`), the fade-in and
-/// its locks.
+/// The held card's freezes (`freeze_before`, `follow_up_before`), the fade-in
+/// and its locks.
 fn register_fade(ctx: &ModContext, shared: &Arc<Shared>) {
     for name in [names::POWERS_BEGIN_STEP, names::POWERS_STEP] {
         let (c1, c2) = (Arc::clone(shared), Arc::clone(shared));
@@ -559,6 +603,19 @@ fn register_fade(ctx: &ModContext, shared: &Arc<Shared>) {
                 move |call| freeze_before(call, &c1),
                 move |call, saved| freeze_after(call, &c2, saved),
             ),
+        );
+    }
+    for name in names::UPGRADE_FOLLOW_UPS {
+        let Some(alarm) = follow_up_alarm(name) else {
+            log::warn!(
+                "co-op rules: {name} is not an upgrade's follow-up alarm; it does not wait on the card"
+            );
+            continue;
+        };
+        let c = Arc::clone(shared);
+        hook_or_warn(
+            name,
+            ctx.hook_before(name, move |call| follow_up_before(call, &c, name, alarm)),
         );
     }
     let c = Arc::clone(shared);
@@ -576,11 +633,14 @@ fn register_fade(ctx: &ModContext, shared: &Arc<Shared>) {
         hook_or_warn(
             name,
             ctx.hook_before(name, move |call| {
-                let left = c.rules.fade.load(Ordering::Relaxed);
-                if left > 0 {
-                    call.skip_original();
-                    log::info!("co-op rules: {name} waits for the fade-in ({left} steps left)");
-                }
+                let fading = || c.rules.fade.load(Ordering::Relaxed) > 0;
+                fail_closed(call, name, fading, |call| {
+                    let left = c.rules.fade.load(Ordering::Relaxed);
+                    if left > 0 {
+                        call.skip_original();
+                        log::info!("co-op rules: {name} waits for the fade-in ({left} steps left)");
+                    }
+                });
             }),
         );
     }
@@ -636,7 +696,10 @@ pub(crate) fn register_score(ctx: &ModContext, shared: &Arc<Shared>) {
     hook_or_warn(
         names::UPDATE_SCORE,
         ctx.hook_before(names::UPDATE_SCORE, move |call| {
-            update_score_before(call, &c);
+            let skips = || c.rules.skips_score.load(Ordering::Relaxed) && !c.rules.own();
+            fail_closed(call, names::UPDATE_SCORE, skips, |call| {
+                update_score_before(call, &c);
+            });
         }),
     );
 }
@@ -780,6 +843,49 @@ fn freeze_after(call: &Call<'_>, s: &Shared, saved: Option<f64>) {
     let _ = call.with(&ctl, |c, _| {
         let _ = c.set_f64(var, p);
     });
+}
+
+/// The alarm number of an upgrade object's follow-up event,
+/// `gml_Object_<m or g><Name>_Alarm_<n>` with `n` from 1 to 11.
+fn follow_up_alarm(name: &str) -> Option<u8> {
+    let (object, n) = name.strip_prefix("gml_Object_")?.rsplit_once("_Alarm_")?;
+    let n: u8 = n.parse().ok()?;
+    let mut c = object.chars();
+    let upgrade = matches!(c.next(), Some('m' | 'g')) && c.next().is_some_and(char::is_uppercase);
+    (upgrade && (1..12).contains(&n)).then_some(n)
+}
+
+/// Before an upgrade's follow-up alarm: on the held card it is skipped and set
+/// to fire the next frame, until the game has left the card.
+fn follow_up_before(call: &mut Call<'_>, s: &Shared, name: &'static str, alarm: u8) {
+    let h = &s.rules;
+    if !h.frozen_unseen.load(Ordering::Relaxed) {
+        let mut held = h.follow_ups.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = held.iter().position(|n| *n == name) {
+            held.swap_remove(i);
+            log::info!("co-op rules: {name} runs in play (it waited on the card)");
+        }
+        return;
+    }
+    let (Some(set), Some(me)) = (h.alarm_set, call.instance()) else {
+        return;
+    };
+    if me
+        .call_builtin(set, &[f64::from(alarm).into(), 1.0.into()])
+        .is_err()
+    {
+        warn_once(
+            "rules-follow-up",
+            &format!("co-op rules: {name}: alarm_set failed; it runs on the card"),
+        );
+        return;
+    }
+    call.skip_original();
+    let mut held = h.follow_ups.lock().unwrap_or_else(PoisonError::into_inner);
+    if !held.contains(&name) {
+        held.push(name);
+        log::info!("co-op rules: {name} waits for play (the card is held)");
+    }
 }
 
 fn as_flag(v: &Value) -> Option<bool> {
@@ -1007,6 +1113,9 @@ pub(crate) fn powers_step(call: &Call<'_>, me: &Instance<'_>, s: &Shared) {
                     "rules-refresh",
                     &format!("co-op rules: refreshLoadout: {e}"),
                 );
+                // Its after-hook never ran: the down rule's brackets close
+                // here.
+                h.downed.close_skipped(call);
             }
             let after_refresh = num(me, s.h.hull);
             // Full hull and shield once more after the loadout refresh.
@@ -1256,7 +1365,7 @@ pub(crate) fn run_tick(call: &Call<'_>, s: &Shared, tick: Tick, now: Instant) {
     let mut ticks: Vec<(CountKind, Option<u8>)> = Vec::new();
     let hidden;
     let poll_count;
-    let (actions, poll_pause, down, banish_ready) = {
+    let (actions, poll_pause, down, banish_ready, is_host) = {
         let mut guard = s.lock();
         let c = &mut *guard;
         let ctx = RunCtx {
@@ -1318,8 +1427,18 @@ pub(crate) fn run_tick(call: &Call<'_>, s: &Shared, tick: Tick, now: Instant) {
         hidden = c.rules.ship_hidden();
         c.core.set_downed(down);
         hooks.active.store(c.rules.active(), Ordering::Relaxed);
+        hooks
+            .skips_score
+            .store(c.rules.skips_own_score(), Ordering::Relaxed);
         hooks.set_frozen_unseen(c.rules.frozen_unseen());
-        (actions, c.rules.held_on_card(), down, banish_ready)
+        (
+            actions,
+            c.rules.held_on_card(),
+            down,
+            banish_ready,
+            // The role the rules latched, which holds while the link is down.
+            c.rules.is_host(),
+        )
     };
     let banish_due = hooks
         .banished
@@ -1327,7 +1446,7 @@ pub(crate) fn run_tick(call: &Call<'_>, s: &Shared, tick: Tick, now: Instant) {
         .unwrap_or_else(PoisonError::into_inner)
         .due(tick.key, banish_ready);
     if banish_due {
-        banish_for_session(call, s);
+        banish_for_session(call, s, is_host);
     }
     if down != hooks.followers_hidden.load(Ordering::Relaxed) {
         // A down applied in a frozen frame (the death and a level-up's
@@ -1395,20 +1514,20 @@ fn ataraxia_taken(call: &Call<'_>, s: &Shared) -> bool {
     taken
 }
 
-/// The session's banished upgrades ([`super::banish`]), through the game's
+/// The session's banished upgrades for this game's role, through the game's
 /// own `banishMod` as `oPowers`, once per co-op run past the start gate.
-fn banish_for_session(call: &Call<'_>, s: &Shared) {
+fn banish_for_session(call: &Call<'_>, s: &Shared, is_host: bool) {
     let h = &s.rules;
     let (Some(script), Some(powers)) = (h.banish_mod, h.powers_obj(call)) else {
         warn_once(
             "rules-banish",
-            "co-op rules: banishMod or oPowers not found; Last Stand stays in the pools",
+            "co-op rules: banishMod or oPowers not found; nothing is banished for co-op",
         );
         return;
     };
     let mut done = Vec::new();
-    for name in SESSION_BANISHED {
-        let Some(idx) = call_b(call, h.asset_get_index, &[(*name).into()])
+    for name in banished_here(is_host) {
+        let Some(idx) = call_b(call, h.asset_get_index, &[name.into()])
             .as_ref()
             .and_then(crate::world::classify::object_index)
         else {
@@ -1439,8 +1558,13 @@ fn banish_for_session(call: &Call<'_>, s: &Shared) {
         }
     }
     log::info!(
-        "co-op rules: banished for this co-op run (the game's own banish): {}",
-        done.join(", ")
+        "co-op rules: banished for this co-op run (the game's own banish): {}; as {}",
+        done.join(", "),
+        if is_host {
+            "the host"
+        } else {
+            "the joining game"
+        }
     );
 }
 
@@ -1535,11 +1659,35 @@ fn back_pressed(call: &Call<'_>, s: &Shared) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::control_to_restore;
+    use super::{control_to_restore, follow_up_alarm};
+    use crate::names::UPGRADE_FOLLOW_UPS;
 
     #[test]
     fn the_control_lift_puts_back_what_it_found() {
         assert_eq!(control_to_restore(0.0), Some(0.0), "down: lifted, 0 after");
         assert_eq!(control_to_restore(1.0), None, "already 1: left alone");
+    }
+
+    /// Every follow-up held on the card is an upgrade object's later alarm.
+    #[test]
+    fn the_follow_ups_held_on_the_card_are_upgrades_later_alarms() {
+        for name in UPGRADE_FOLLOW_UPS {
+            assert_eq!(follow_up_alarm(name), Some(1), "{name}");
+        }
+        assert_eq!(
+            follow_up_alarm("gml_Object_mChallenger_Alarm_0"),
+            None,
+            "the pick itself"
+        );
+        assert_eq!(follow_up_alarm("gml_Object_gSalvo_Alarm_2"), Some(2));
+        for not in [
+            "gml_Object_oWaves_Alarm_1",
+            "gml_Object_mod_Alarm_1",
+            "gml_Script_mChallenger_Alarm_1",
+            "gml_Object_mChallenger_Alarm_12",
+            "gml_Object_mChallenger_Step_0",
+        ] {
+            assert_eq!(follow_up_alarm(not), None, "{not}");
+        }
     }
 }

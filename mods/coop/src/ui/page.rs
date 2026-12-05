@@ -25,9 +25,10 @@
 //! the game's main menu ("page mode"); the page answers confirm, left/right
 //! and back with [`Effect`]s.
 //!
-//! **Co-op** holds the Steam rows, colour, labels, wild mods, "Codes and LAN" and back;
-//! **Codes and LAN** holds the lobby's code and address requests. Steam goes
-//! through [`super::steam_link`] only.
+//! **Co-op** holds the Steam rows, colour, "Partner on Screen", wild mods, "Codes
+//! and LAN" and back; **Partner on Screen** holds this player's own partner
+//! labels and fade; **Codes and LAN** holds the lobby's code and address
+//! requests. Steam goes through [`super::steam_link`] only.
 
 #![forbid(unsafe_code)]
 
@@ -102,7 +103,7 @@ pub enum LineKind {
     Body,
     /// A connection code: `fontMedium`, never wrapped.
     Code,
-    /// A Steam room code to read out: `fontLarge`, never wrapped.
+    /// A Steam room code to read out: `fontXLarge`, never wrapped.
     RoomCode,
     /// `fontSmall` at 0.65 alpha.
     Small,
@@ -164,6 +165,7 @@ impl ColLine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageId {
     Main,
+    Partner,
     Lan,
 }
 
@@ -180,7 +182,11 @@ pub enum RowId {
     /// "Who Can Join": Friends, Invite Only, Room Code.
     WhoCanJoin,
     ShipColour,
+    PartnerScreen,
     PartnerLabels,
+    /// "Partner Fade": Off, 35% Fainter, 60% Fainter (`crate::mirror::fade`).
+    PartnerFade,
+    FadeNear,
     /// "Wild Mods": Sync, Force On, Force Off (this player's own, `crate::wild`).
     WildMods,
     CodesAndLan,
@@ -209,13 +215,20 @@ pub fn main_rows(steam: &SteamView) -> Vec<RowId> {
         RowId::RoomCode,
         RowId::WhoCanJoin,
         RowId::ShipColour,
-        RowId::PartnerLabels,
+        RowId::PartnerScreen,
         RowId::WildMods,
         RowId::CodesAndLan,
         RowId::Back,
     ]);
     rows
 }
+
+const PARTNER_ROWS: [RowId; 4] = [
+    RowId::PartnerLabels,
+    RowId::PartnerFade,
+    RowId::FadeNear,
+    RowId::Back,
+];
 
 const LAN_ROWS: [RowId; 8] = [
     RowId::CopyCode,
@@ -234,6 +247,7 @@ impl PageId {
     pub fn rows(self, steam: &SteamView) -> Vec<RowId> {
         match self {
             Self::Main => main_rows(steam),
+            Self::Partner => PARTNER_ROWS.to_vec(),
             Self::Lan => LAN_ROWS.to_vec(),
         }
     }
@@ -325,6 +339,10 @@ pub enum Effect {
     SetColor(ColorChoice),
     /// The label switches changed (use them, save them).
     SetLabels(LabelMode),
+    /// Partner Fade changed, percent fainter (use it, save it).
+    SetFade(u8),
+    /// Fade Only Near You changed (use it, save it).
+    SetFadeNear(bool),
     /// The Wild Mods row changed (use it, save it).
     SetWild(WildMods),
     /// The page closed: give the menu back.
@@ -388,6 +406,8 @@ pub struct Page {
     colors: Vec<ColorChoice>,
     color: usize,
     labels: LabelMode,
+    fade: u8,
+    fade_near: bool,
     /// The Wild Mods row (`wild_mods`).
     wild: WildMods,
     message: Option<(String, Tone, u64)>,
@@ -409,6 +429,8 @@ impl Page {
             color: colors.1.min(colors.0.len().saturating_sub(1)),
             colors: colors.0,
             labels,
+            fade: crate::mirror::fade::DEFAULT_PCT,
+            fade_near: crate::mirror::fade::DEFAULT_NEAR,
             wild: WildMods::default(),
             message: None,
             tick: 0,
@@ -470,6 +492,18 @@ impl Page {
     #[must_use]
     pub fn labels(&self) -> LabelMode {
         self.labels
+    }
+
+    /// The two fade rows as configured (`partner_fade`, `partner_fade_near`).
+    pub fn set_fade(&mut self, pct: u8, near: bool) {
+        self.fade = pct;
+        self.fade_near = near;
+    }
+
+    /// The two fade rows' values.
+    #[must_use]
+    pub fn fade(&self) -> (u8, bool) {
+        (self.fade, self.fade_near)
     }
 
     /// The Wild Mods row as configured (`wild_mods`).
@@ -540,7 +574,18 @@ impl Page {
                 steam.offers.visibility,
             ),
             RowId::ShipColour => ("Label Colour", self.color().map(|c| c.label.clone()), true),
+            RowId::PartnerScreen => ("Partner on Screen...", None, true),
             RowId::PartnerLabels => ("Partner Labels", Some(self.labels.label().to_owned()), true),
+            RowId::PartnerFade => (
+                "Partner Fade",
+                Some(crate::mirror::fade::label(self.fade)),
+                true,
+            ),
+            RowId::FadeNear => (
+                "Fade Only Near You",
+                Some(if self.fade_near { en::ON } else { en::OFF }.to_owned()),
+                self.fade > 0,
+            ),
             RowId::WildMods => ("Wild Mods", Some(self.wild.label().to_owned()), true),
             RowId::CodesAndLan => ("Codes and LAN", None, true),
             RowId::Back => (en::BACK, None, true),
@@ -644,8 +689,14 @@ impl Page {
             RowId::WhoCanJoin
             | RowId::ShipColour
             | RowId::PartnerLabels
+            | RowId::PartnerFade
+            | RowId::FadeNear
             | RowId::WildMods
             | RowId::Role => self.shift_row(index, 1, steam, status),
+            RowId::PartnerScreen => {
+                self.show(PageId::Partner);
+                vec![Effect::Switched(PageId::Partner)]
+            }
             RowId::CodesAndLan => {
                 self.show(PageId::Lan);
                 vec![Effect::Switched(PageId::Lan)]
@@ -801,6 +852,16 @@ impl Page {
                 self.labels = self.labels.step(dir);
                 vec![Effect::SetLabels(self.labels)]
             }
+            Some(RowId::PartnerFade) => {
+                self.fade = crate::mirror::fade::step(self.fade, dir);
+                self.say(self.fade_explain(), Tone::Info);
+                vec![Effect::SetFade(self.fade)]
+            }
+            Some(RowId::FadeNear) => {
+                self.fade_near = !self.fade_near;
+                self.say(self.fade_explain(), Tone::Info);
+                vec![Effect::SetFadeNear(self.fade_near)]
+            }
             Some(RowId::WildMods) => {
                 self.wild = self.wild.step(dir);
                 self.say(self.wild.explain(), Tone::Info);
@@ -842,6 +903,8 @@ impl Page {
             Some(
                 RowId::ShipColour
                     | RowId::PartnerLabels
+                    | RowId::PartnerFade
+                    | RowId::FadeNear
                     | RowId::WildMods
                     | RowId::WhoCanJoin
                     | RowId::Role
@@ -855,7 +918,7 @@ impl Page {
             return Vec::new();
         }
         match self.open {
-            Some(PageId::Lan) => {
+            Some(PageId::Lan | PageId::Partner) => {
                 self.show(PageId::Main);
                 vec![Effect::Switched(PageId::Main)]
             }
@@ -985,6 +1048,7 @@ impl Page {
         let page = self.open?;
         let mut column = match page {
             PageId::Main => self.steam_column(steam, status),
+            PageId::Partner => Self::partner_column(),
             PageId::Lan => self.lan.column(status),
         };
         if let (PageId::Main, Some(line)) = (page, &self.host_run) {
@@ -999,6 +1063,7 @@ impl Page {
             page,
             title: match page {
                 PageId::Main => en::COOP_TITLE,
+                PageId::Partner => en::PARTNER_TITLE,
                 PageId::Lan => en::LAN_TITLE,
             }
             .into(),
@@ -1007,6 +1072,41 @@ impl Page {
             entry: self.entry_view(status),
             confirm: self.confirm.as_ref().map(|c| c.question.clone()),
         })
+    }
+
+    /// What the two fade rows do now, in words (the message on a change).
+    fn fade_explain(&self) -> String {
+        let shown = 100 - u32::from(self.fade.min(100));
+        match (self.fade, self.fade_near) {
+            (0, _) => "Your partner's things are drawn as they are.".to_owned(),
+            (_, true) => format!(
+                "Near your ship, your partner's shots, constructs and effects are drawn at \
+                 {shown}%; further away, as they are."
+            ),
+            (_, false) => format!(
+                "Your partner's shots, constructs and effects are drawn at {shown}% everywhere."
+            ),
+        }
+    }
+
+    /// The Partner on Screen page's column: what its rows do.
+    fn partner_column() -> Vec<ColLine> {
+        vec![
+            ColLine::heading("ON YOUR SCREEN"),
+            ColLine::body(
+                "Partner Fade draws your partner's shots, constructs and effects fainter, so \
+                 yours stand out. Their ship stays as it is.",
+                Tone::Info,
+            ),
+            ColLine::small(
+                "Fade Only Near You: on, only around your ship; off, everywhere.",
+                Tone::Info,
+            ),
+            ColLine::small(
+                "These are yours alone: your partner sets their own.",
+                Tone::Info,
+            ),
+        ]
     }
 
     /// The heading and what the Steam state means, in words.
@@ -1513,7 +1613,12 @@ mod tests {
             matches!(&e[0], Effect::SetColor(ch) if ch.key == "purple"),
             "wraps"
         );
-        let l = idx(PageId::Main, RowId::PartnerLabels);
+        // Partner Labels is on the Partner on Screen page.
+        assert_eq!(
+            p.confirm_row(idx(PageId::Main, RowId::PartnerScreen), &s, None),
+            vec![Effect::Switched(PageId::Partner)]
+        );
+        let l = idx(PageId::Partner, RowId::PartnerLabels);
         assert_eq!(
             p.confirm_row(l, &s, None),
             vec![Effect::SetLabels(LabelMode::Name)]
@@ -1523,9 +1628,66 @@ mod tests {
             p.shift_row(l, -1, &s, None),
             vec![Effect::SetLabels(LabelMode::Off)]
         );
-        assert!(p.row_shifts(l, &s) && !p.row_shifts(idx(PageId::Main, RowId::Back), &s));
+        assert!(p.row_shifts(l, &s) && !p.row_shifts(idx(PageId::Partner, RowId::Back), &s));
         assert_eq!(LabelMode::from_flags(true, true), LabelMode::Both);
         assert!(LabelMode::Both.names() && LabelMode::Both.marker());
+    }
+
+    #[test]
+    fn partner_fade_rows_go_round_say_what_they_do_and_save() {
+        let mut p = page();
+        let s = steam();
+        assert_eq!(
+            p.fade(),
+            (60, true),
+            "the defaults: drawn at 40 %, near only"
+        );
+        assert!(
+            !main_rows(&s).contains(&RowId::PartnerFade),
+            "on its own page"
+        );
+        p.confirm_row(idx(PageId::Main, RowId::PartnerScreen), &s, None);
+        let v = p.view(&s, None).unwrap();
+        assert_eq!(v.title, en::PARTNER_TITLE);
+        let labels: Vec<(&str, Option<&str>)> = v
+            .rows
+            .iter()
+            .map(|r| (r.label.as_str(), r.value.as_deref()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Partner Labels", Some("Off")),
+                ("Partner Fade", Some("60% Fainter")),
+                ("Fade Only Near You", Some("On")),
+                (en::BACK, None),
+            ]
+        );
+        assert!(col_text(&v).contains("Their ship stays as it is."));
+        let f = idx(PageId::Partner, RowId::PartnerFade);
+        let n = idx(PageId::Partner, RowId::FadeNear);
+        assert!(p.row_shifts(f, &s) && p.row_shifts(n, &s));
+        assert_eq!(p.shift_row(f, -1, &s, None), vec![Effect::SetFade(35)]);
+        assert_eq!(p.shift_row(f, 1, &s, None), vec![Effect::SetFade(60)]);
+        assert!(col_text(&p.view(&s, None).unwrap()).contains(
+            "Near your ship, your partner's shots, constructs and effects are drawn at 40%"
+        ));
+        assert_eq!(
+            p.shift_row(n, 1, &s, None),
+            vec![Effect::SetFadeNear(false)]
+        );
+        assert!(col_text(&p.view(&s, None).unwrap()).contains("drawn at 40% everywhere"));
+        assert_eq!(p.confirm_row(f, &s, None), vec![Effect::SetFade(0)]);
+        let v = p.view(&s, None).unwrap();
+        assert!(col_text(&v).contains("drawn as they are"));
+        assert_eq!(v.rows[f].value.as_deref(), Some("Off"));
+        assert!(!v.rows[n].enabled, "dimmed while the fade is off");
+        assert_eq!(p.shift_row(f, -1, &s, None), vec![Effect::SetFade(60)]);
+        assert_eq!(p.fade(), (60, false));
+        assert_eq!(p.back(), vec![Effect::Switched(PageId::Main)]);
+        assert_eq!(p.open, Some(PageId::Main));
+        p.set_fade(0, true);
+        assert_eq!(p.fade(), (0, true));
     }
 
     #[test]

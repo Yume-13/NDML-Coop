@@ -26,8 +26,9 @@
 //! The smoothed `local_recv - remote_send` of each arrival, the **baseline**,
 //! gives `arrival_time(local) = local - baseline`; `remote_now` adds half the
 //! RTT and `render_time` subtracts the interpolation delay. The baseline is a
-//! running mean, then an exponential average (gain 1/32); a run of outliers
-//! resets it.
+//! running mean, then an exponential average (gain 1/32). A run of outliers
+//! that arrives at the sender's pace resets it. A run received at once is late
+//! data and does not.
 
 #![forbid(unsafe_code)]
 
@@ -55,6 +56,9 @@ pub struct ClockSync {
     last_transit: Option<f64>,
     samples: u64,
     outliers: u32,
+    /// (remote send, local receive) of the current outlier run's first sample,
+    /// in seconds.
+    outliers_from: Option<(f64, f64)>,
 }
 
 impl ClockSync {
@@ -85,14 +89,21 @@ impl ClockSync {
         let limit = (8.0 * self.jitter).max(0.25);
         if dev.abs() > limit && self.samples >= SYNC_SAMPLES {
             self.outliers += 1;
-            if self.outliers >= OUTLIER_RESET {
+            let (send, recv) = (remote_send.as_secs_f64(), local_recv.as_secs_f64());
+            let (send0, recv0) = *self.outliers_from.get_or_insert((send, recv));
+            // A batch received at once after a long local frame spans no local
+            // time.
+            let paced = (recv - recv0) * 2.0 >= send - send0;
+            if self.outliers >= OUTLIER_RESET && paced {
                 self.baseline = transit;
                 self.samples = 1;
                 self.outliers = 0;
+                self.outliers_from = None;
             }
             return;
         }
         self.outliers = 0;
+        self.outliers_from = None;
         self.samples += 1;
         #[allow(clippy::cast_precision_loss)] // samples <= MEAN_SAMPLES here
         let gain = if self.samples <= MEAN_SAMPLES {
@@ -215,6 +226,31 @@ mod tests {
             assert!((0.010..0.022).contains(&step), "step {step} at {ms}");
             last = now;
         }
+    }
+
+    /// Samples that arrive in one batch after a 600 ms local stall move the
+    /// baseline only in small steps, and it recovers afterwards.
+    #[test]
+    fn a_batch_after_a_long_frame_here_is_no_clock_move() {
+        let mut c = ClockSync::new();
+        let mut rng = Rng::new(9);
+        feed(&mut c, &mut rng, 0, 2000);
+        let at = |c: &ClockSync| c.arrival_time(Duration::from_secs(10));
+        let before = at(&c);
+        let mut last = before;
+        let mut step = 0.0f64;
+        for ms in (2000..2600).step_by(16) {
+            c.observe(
+                Duration::from_millis(ms + 5000),
+                Duration::from_millis(2640),
+            );
+            step = step.max(time::signed_secs(last, at(&c)).abs());
+            last = at(&c);
+        }
+        assert!(step < 0.010, "a jump of {step} s");
+        feed(&mut c, &mut rng, 2600, 4000);
+        let back = time::signed_secs(before, at(&c)).abs();
+        assert!(back < 0.005, "{back} s off after it");
     }
 
     #[test]

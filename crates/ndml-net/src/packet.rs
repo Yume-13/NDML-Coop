@@ -55,7 +55,7 @@ use std::fmt;
 pub const MAGIC: [u8; 2] = *b"ND";
 /// Bumped on any incompatible wire or protocol change; packets with another
 /// version are dropped.
-pub const PROTOCOL_VERSION: u8 = 12;
+pub const PROTOCOL_VERSION: u8 = 13;
 /// Largest datagram ever sent.
 pub const MAX_DATAGRAM: usize = 1200;
 /// Size of the fixed header.
@@ -518,7 +518,7 @@ mod tests {
                 assert_eq!(Header::read(&buf).unwrap().0, h);
             }
         }
-        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(PROTOCOL_VERSION, 13);
         let mut v7 = Vec::new();
         header().write(&mut v7);
         v7[2] = 7;
@@ -622,5 +622,70 @@ mod tests {
         assert_eq!(PacketKind::Refused.to_byte(), 5);
         assert!(RefuseReason::Full.to_string().contains("full"));
         assert_eq!(RefuseReason::RunInProgress.key(), "run_in_progress");
+    }
+
+    /// Released protocol numbers and the hash of their wire ([`wire_hash`]), in
+    /// release order. `None` marks a number released without a hash: the code
+    /// may not use it again. Each release appends the line printed by
+    /// `cargo test -p ndml-net --lib record_released_wire -- --ignored --nocapture`.
+    const RELEASED: &[(u8, Option<u64>)] = &[
+        (11, None),                        // 0.0.1
+        (12, None),                        // 0.0.2
+        (13, Some(0x09d2_452a_31c5_7f26)), // 0.0.3
+    ];
+
+    /// FNV-1a (64 bits) over each exemplar message's length and encoding, in
+    /// order.
+    fn wire_hash() -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for m in crate::exemplars::all_messages() {
+            let bytes = postcard::to_allocvec(&m).expect("an exemplar encodes");
+            eat(&u32::try_from(bytes.len()).expect("small").to_le_bytes());
+            eat(&bytes);
+        }
+        h
+    }
+
+    /// While [`PROTOCOL_VERSION`] is a released number, every exemplar encodes
+    /// as that release encoded it. An unreleased number may change freely.
+    #[test]
+    fn a_released_protocol_keeps_its_wire() {
+        assert!(
+            RELEASED.windows(2).all(|w| w[0].0 < w[1].0),
+            "RELEASED is in release order"
+        );
+        let newest = RELEASED.last().map_or(0, |(v, _)| *v);
+        assert!(
+            PROTOCOL_VERSION >= newest,
+            "PROTOCOL_VERSION {PROTOCOL_VERSION} is older than the newest release ({newest})"
+        );
+        assert_eq!(wire_hash(), wire_hash(), "the hash is stable");
+        if let Some((_, recorded)) = RELEASED.iter().find(|(v, _)| *v == PROTOCOL_VERSION) {
+            let recorded = recorded.unwrap_or_else(|| {
+                panic!(
+                    "PROTOCOL_VERSION {PROTOCOL_VERSION} was released before this check: bump it \
+                     past {newest}"
+                )
+            });
+            assert_eq!(
+                wire_hash(),
+                recorded,
+                "the messages no longer encode as protocol {PROTOCOL_VERSION} shipped them: bump \
+                 PROTOCOL_VERSION (once per release) or undo the wire change"
+            );
+        }
+    }
+
+    /// Prints the line a release appends to [`RELEASED`].
+    #[test]
+    #[ignore = "run by hand when a release ships"]
+    fn record_released_wire() {
+        println!("({PROTOCOL_VERSION}, Some({:#018x})),", wire_hash());
     }
 }

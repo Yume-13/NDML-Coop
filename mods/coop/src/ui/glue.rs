@@ -1272,6 +1272,17 @@ fn apply(call: &Call<'_>, s: &Shared, me: &Instance<'_>, effects: Vec<Effect>) {
                     ],
                 );
             }
+            Effect::SetFade(pct) => {
+                // Read by the mirror every frame (`mirror_step`).
+                s.lock().settings.partner_fade = pct;
+                log::info!("co-op page: Partner Fade {pct}");
+                persist(s, &[("partner_fade", pct.to_string())]);
+            }
+            Effect::SetFadeNear(on) => {
+                s.lock().settings.partner_fade_near = on;
+                log::info!("co-op page: Fade Only Near You {on}");
+                persist(s, &[("partner_fade_near", on.to_string())]);
+            }
             Effect::SetWild(w) => {
                 // Read at the next run's start and its upgrade screens (`wild_glue`).
                 s.lock().settings.wild_mods = w;
@@ -1432,7 +1443,7 @@ pub(crate) fn menu_tick(call: &Call<'_>, s: &Shared) {
 
 /// Once per link, when [`menu::ToNewGame::due`] and `confirmMenu`'s guards
 /// allow: the page closed and the game's Game Start pressed as `oMenu`. A press
-/// the game did not take (`alarm[1]` not set) is tried again next frame.
+/// that did nothing is tried again next frame ([`menu::ToNewGame::pressed`]).
 fn to_new_game(call: &Call<'_>, s: &Shared, me: &Instance<'_>) {
     let dialog = truthy(me, s.ui.menu.new_game_check).unwrap_or(true);
     let (due, page_open) = {
@@ -1474,12 +1485,17 @@ fn to_new_game(call: &Call<'_>, s: &Shared, me: &Instance<'_>) {
         );
         return;
     }
-    let leaving = call_b(call, s.ui.b.alarm_get, &[1.0.into()])
-        .and_then(|v| v.as_f64())
-        .is_some_and(|a| a >= 0.0);
-    if leaving {
-        s.lock().menu.to_new_game.spent();
-        log::info!("co-op: linked: off to the new game screen (once per link)");
+    let alarm = call_b(call, s.ui.b.alarm_get, &[1.0.into()]).and_then(|v| v.as_f64());
+    let question = truthy(me, s.ui.menu.new_game_check);
+    let press = s.lock().menu.to_new_game.pressed(alarm, question);
+    match press {
+        menu::Press::Left => {
+            log::info!("co-op: linked: off to the new game screen (once per link)");
+        }
+        menu::Press::ToPlayer => log::info!(
+            "co-op: linked: Game Start for the new link asked the game's own saved-run question; the player answers it (once per link)"
+        ),
+        menu::Press::Again => {}
     }
 }
 

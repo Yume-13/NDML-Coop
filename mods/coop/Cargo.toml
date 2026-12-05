@@ -22,6 +22,8 @@ cpu-time.workspace = true
 
 [dev-dependencies]
 toml.workspace = true
+# One exemplar of every message (`ndml_net::exemplars`) for the routing test.
+ndml-net = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

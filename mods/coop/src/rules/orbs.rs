@@ -246,6 +246,8 @@ pub struct HostOrbs {
     kinds: HashMap<u16, u8>,
     frame: u64,
     pub counts: HostOrbCounts,
+    /// Partners' collects heard while this game is frozen.
+    pub collects: HeldCollects,
 }
 
 impl HostOrbs {
@@ -506,6 +508,74 @@ impl HostResync {
     }
 }
 
+/// Host: partners' collects heard while this game is frozen, credited oldest
+/// first once its world runs again. A credit under the freeze could level the
+/// host up on a held card. Past [`HeldCollects::MAX`] a collect is refused.
+#[derive(Debug, Clone, Default)]
+pub struct HeldCollects {
+    queue: std::collections::VecDeque<(u16, PeerId)>,
+}
+
+/// One frame's partners' collects ([`HeldCollects::take`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DueCollects {
+    /// To credit now, in this order.
+    pub credit: Vec<(u16, PeerId)>,
+    /// To send now: the answers to collects refused while frozen.
+    pub refused: Vec<Message>,
+}
+
+impl HeldCollects {
+    /// Collects held at most.
+    pub const MAX: usize = 256;
+
+    /// This frame's partners' collects in `inbox`, the host's own left out.
+    /// While `frozen` none is due. Otherwise the held ones come first.
+    pub fn take(&mut self, frozen: bool, inbox: &[Message]) -> DueCollects {
+        let new = inbox.iter().filter_map(|m| {
+            if let Message::OrbCollect { orb_id, peer } = *m
+                && peer != PeerId::HOST
+            {
+                Some((orb_id, peer))
+            } else {
+                None
+            }
+        });
+        let mut due = DueCollects::default();
+        if frozen {
+            for (orb_id, peer) in new {
+                if self.queue.len() < Self::MAX {
+                    self.queue.push_back((orb_id, peer));
+                } else {
+                    log::warn!(
+                        "co-op orbs: partner pickup {orb_id} refused: over the freeze's hold"
+                    );
+                    due.refused.push(Message::OrbCollect {
+                        orb_id,
+                        peer: PeerId::HOST,
+                    });
+                }
+            }
+            return due;
+        }
+        if !self.queue.is_empty() {
+            log::info!(
+                "co-op orbs: {} partner pickups heard during the freeze credited now",
+                self.queue.len()
+            );
+        }
+        due.credit.extend(self.queue.drain(..));
+        due.credit.extend(new);
+        due
+    }
+
+    /// Held now.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.queue.len()
+    }
+}
+
 /// Joining side: the host's orb spawns not made here yet (this game frozen,
 /// or over the per-frame cap). An orb taken or run out while its spawn is
 /// held is never made.
@@ -550,6 +620,69 @@ impl<T> HeldSpawns<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PARTNER: PeerId = PeerId(1);
+
+    /// A pickup heard while frozen is credited once the world runs, oldest
+    /// first.
+    #[test]
+    fn a_partners_pickup_heard_during_a_freeze_is_credited_at_the_resume() {
+        let c = |orb_id| Message::OrbCollect {
+            orb_id,
+            peer: PARTNER,
+        };
+        let mut h = HeldCollects::default();
+        assert_eq!(
+            h.take(true, &[c(5)]),
+            DueCollects::default(),
+            "frozen: held"
+        );
+        assert_eq!(h.take(true, &[]), DueCollects::default());
+        let own = Message::OrbCollect {
+            orb_id: 7,
+            peer: PeerId::HOST,
+        };
+        assert_eq!(h.take(true, &[own, c(6)]), DueCollects::default());
+        assert_eq!(
+            h.held(),
+            2,
+            "the host's own word is not a partner's collect"
+        );
+        let due = h.take(false, &[c(9)]);
+        assert_eq!(
+            due.credit,
+            vec![(5, PARTNER), (6, PARTNER), (9, PARTNER)],
+            "the resume: oldest first"
+        );
+        assert!(due.refused.is_empty() && h.held() == 0);
+        // Running: straight through.
+        assert_eq!(h.take(false, &[c(10)]).credit, vec![(10, PARTNER)]);
+    }
+
+    /// Past the bound while frozen, a collect is refused and the held ones
+    /// stay.
+    #[test]
+    fn past_the_bound_a_frozen_collect_is_refused_not_credited() {
+        let c = |orb_id| Message::OrbCollect {
+            orb_id,
+            peer: PARTNER,
+        };
+        let mut h = HeldCollects::default();
+        let full: Vec<_> = (0..u16::try_from(HeldCollects::MAX).unwrap_or(u16::MAX))
+            .map(c)
+            .collect();
+        assert_eq!(h.take(true, &full), DueCollects::default());
+        let due = h.take(true, &[c(9000)]);
+        assert_eq!(
+            due.refused,
+            vec![Message::OrbCollect {
+                orb_id: 9000,
+                peer: PeerId::HOST
+            }]
+        );
+        assert!(due.credit.is_empty());
+        assert_eq!(h.take(false, &[]).credit.len(), HeldCollects::MAX);
+    }
 
     #[test]
     fn a_held_spawn_whose_orb_is_gone_is_never_made() {

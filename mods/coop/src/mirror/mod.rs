@@ -22,7 +22,8 @@
 
 //! The generic player-side mirror: the owner (the game whose instances they
 //! are) sends every player-side instance's sprite and pose; the viewer draws
-//! each as an inert `oPlayerAttack` proxy.
+//! each as a proxy of the painter `oAchiApproachGlow`, or of `oPlayerAttack`
+//! when the game has no painter.
 //!
 //! Player-side: objects whose own or an ancestor's name starts with `oPlayer`
 //! (except `oPlayer` and `oPlayerAttack`), and by lineage anything a create
@@ -36,12 +37,16 @@
 // Short names follow the formulas (s = samples, t = time).
 #![allow(clippy::many_single_char_names)]
 
+mod draw;
+pub mod fade;
 pub mod glue;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+use ndml_net::Message;
 use ndml_net::interp::{Segments, Vec2};
 use ndml_net::mirror::{MirrorEntry, MirrorLeader, MirrorLook};
+use ndml_net::msg::PeerId;
 
 /// Viewer: display delay behind the newest frame before the clocks sync, ms.
 pub const DELAY_MS: u32 = 100;
@@ -62,6 +67,56 @@ pub const SEND_EVERY: u64 = 2;
 /// Minimum gap between owner frames, ms. Matches the ship states' 14 ms floor
 /// at paired steps, so riders stay in step with the ship.
 pub const SEND_GAP_MS: u32 = 28;
+
+/// The partner's mirror messages from their arrival to the next run tick.
+/// A menu frame drops the poses, which belong to the partner's last run.
+/// A partner's `RunLeft` drops everything held from that partner.
+#[derive(Debug, Default)]
+pub struct Inbox(Vec<(PeerId, bool, Message)>);
+
+impl Inbox {
+    /// Messages held at most: a flood is let go whole.
+    const MAX: usize = 4096;
+
+    /// A message `from` a peer. `pose`: a `MirrorFrame`.
+    pub fn push(&mut self, from: PeerId, pose: bool, m: Message) {
+        if self.0.len() >= Self::MAX {
+            self.0.clear();
+        }
+        self.0.push((from, pose, m));
+    }
+
+    /// A menu frame: the partner's poses go, the rest stays.
+    pub fn menu_frame(&mut self) {
+        self.0.retain(|(_, pose, _)| !pose);
+    }
+
+    /// `peer` left its run: what came from it so far goes.
+    pub fn run_left(&mut self, peer: PeerId) {
+        self.0.retain(|(from, ..)| *from != peer);
+    }
+
+    #[must_use]
+    pub fn take(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.0)
+            .into_iter()
+            .map(|(.., m)| m)
+            .collect()
+    }
+}
+
+/// A run tick of `run` (the run controller's key and its start stamp's bits)
+/// after one of `last`: whether it is another run, and the run to keep.
+/// A stamp learnt late is kept.
+#[must_use]
+pub fn next_run(
+    last: Option<(usize, Option<u64>)>,
+    (key, stamp): (usize, Option<u64>),
+) -> (bool, (usize, Option<u64>)) {
+    let new = last.is_some_and(|(k, s)| k != key || (s.is_some() && stamp.is_some() && s != stamp));
+    let kept = last.filter(|_| !new).and_then(|r| r.1);
+    (new, (key, stamp.or(kept)))
+}
 
 /// Whether an owner frame is due at `now_ms` after one at `last_ms`.
 #[must_use]
@@ -242,6 +297,144 @@ impl Sender {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+}
+
+/// Viewer: a proxy drawn this frame for one of the partner's instances.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnProxy {
+    pub owner: ndml_net::msg::PeerId,
+    /// The partner's key of the instance.
+    pub key: u16,
+    /// The partner's object index of the instance (`MirrorLook.object`).
+    pub object: u16,
+    /// The proxy instance.
+    pub id: ndml_sdk::Value,
+    /// Frames since its key got this proxy, made or taken from the pool.
+    pub age: u64,
+}
+
+#[derive(Debug, Default)]
+struct Proxy {
+    id: Option<ndml_sdk::Value>,
+    sprite: Option<i32>,
+    depth: Option<i32>,
+    /// The partner's object it stands for (its look), for the idle pool.
+    object: u16,
+    /// Its Partner Fade factor last frame ([`fade::ease`]). `None` until its
+    /// first fade.
+    fade: Option<f64>,
+    /// The frame its key got it ([`DrawnProxy::age`]).
+    since: u64,
+}
+
+/// What the send pass knows of an object ([`object_classes`]).
+mod class {
+    /// Classified (in the family table, as family or not).
+    pub const KNOWN: u8 = 1;
+    /// A player-side family object: its instances are sent.
+    pub const FAMILY: u8 = 2;
+    /// Screen UI: never sent, whatever made it.
+    pub const GUI: u8 = 4;
+    /// One of the ship's aiming aids: never sent.
+    pub const AID: u8 = 8;
+    /// Not looked at (the proxies' object).
+    pub const SKIP: u8 = 16;
+    /// Some instance of it was made by a sent one (the lineage set).
+    pub const LINEAGE: u8 = 32;
+}
+
+/// The send pass's object table: the [`class`] bits of each object, by object
+/// index.
+fn object_classes(
+    families: &HashMap<u32, bool>,
+    gui: &HashSet<u32>,
+    aids: &HashSet<u32>,
+    lineage: &HashSet<(usize, u32)>,
+    skip: impl Iterator<Item = u32>,
+) -> Vec<u8> {
+    let mut table: Vec<u8> = Vec::new();
+    let mut set = |o: u32, bits: u8| {
+        let i = o as usize;
+        if table.len() <= i {
+            table.resize(i + 1, 0);
+        }
+        table[i] |= bits;
+    };
+    for (&o, &family) in families {
+        set(o, class::KNOWN | if family { class::FAMILY } else { 0 });
+    }
+    for &o in gui {
+        set(o, class::GUI);
+    }
+    for &o in aids {
+        set(o, class::AID);
+    }
+    for &(_, o) in lineage {
+        set(o, class::LINEAGE);
+    }
+    for o in skip {
+        set(o, class::SKIP);
+    }
+    table
+}
+
+/// What the viewer writes to one proxy this frame besides its pose.
+#[derive(Debug, Clone)]
+struct ProxyWrite {
+    id: ndml_sdk::Value,
+    /// The look's sprite is not written yet.
+    sprite: bool,
+    /// The look's depth is not written yet.
+    depth: bool,
+    /// Visible on the owner, with a sprite or with Draw code of its own.
+    drawable: bool,
+    /// `image_alpha`: the owner's, times the Partner Fade.
+    alpha: f64,
+}
+
+/// The frame's writes, one per shown key (`None`: no proxy yet). Each proxy's
+/// fade is eased from its last and kept on it, and `faded` is told the factor.
+fn proxy_writes(
+    proxies: &mut HashMap<u16, Proxy>,
+    draw_view: &draw::ViewerDraw,
+    ship_parts: &HashSet<u32>,
+    shown: &[Shown],
+    fade: &fade::FadeView,
+    dt_s: f64,
+    mut faded: impl FnMut(f64),
+) -> Vec<Option<ProxyWrite>> {
+    let mut code: HashMap<u16, bool> = HashMap::new();
+    shown
+        .iter()
+        .map(|s| {
+            let p = proxies.get_mut(&s.key)?;
+            let id = p.id.clone()?;
+            let runs = *code
+                .entry(s.look.object)
+                .or_insert_with(|| draw_view.runs_code(s.look.object));
+            let factor = if fade.off() || ship_parts.contains(&u32::from(s.look.object)) {
+                1.0
+            } else {
+                fade::ease(p.fade, fade.target(s.x, s.y), dt_s)
+            };
+            p.fade = Some(factor);
+            faded(factor);
+            Some(ProxyWrite {
+                id,
+                sprite: p.sprite != Some(s.look.sprite),
+                depth: p.depth != Some(s.look.depth),
+                drawable: s.look.visible && (s.look.sprite >= 0 || runs),
+                alpha: s.alpha * factor,
+            })
+        })
+        .collect()
+}
+
+fn id_key(v: &ndml_sdk::Value) -> Option<u64> {
+    match v {
+        ndml_sdk::Value::Ref(p) => Some(*p),
+        other => other.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64),
     }
 }
 
@@ -445,21 +638,12 @@ impl Receiver {
         self.tracks.is_empty()
     }
 
+    /// The run's end: everything but the settings starts again.
     pub fn clear(&mut self) {
-        self.tracks.clear();
-        self.looks.clear();
-        self.newest = None;
-        self.frames.clear();
-        self.last_t = None;
-    }
-
-    /// A new run here: drop the last run's poses; keep the looks (sent once).
-    pub fn new_run(&mut self) {
-        self.tracks.clear();
-        self.frames.clear();
-        self.last_t = None;
-        self.quiet = (None, 0);
-        self.jump = None;
+        *self = Self {
+            carry_ms: self.carry_ms,
+            ..Self::default()
+        };
     }
 }
 
@@ -666,6 +850,259 @@ fn repeats(a: &Shown, b: &Shown, c: &Shown, ta: f64, tb: f64, tc: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndml_net::mirror::MirrorDraw;
+
+    /// A menu frame drops the partner's poses and keeps its looks and leaders.
+    /// Its `RunLeft` drops what is held from it, and its next run's messages
+    /// stay.
+    #[test]
+    fn the_held_messages_of_a_run_the_partner_left_do_not_reach_its_next() {
+        use ndml_net::mirror::{MirrorFrame, MirrorLeaders, MirrorLooks};
+        let (p, other) = (PeerId(1), PeerId(2));
+        let look = MirrorLook {
+            key: 3,
+            object: 40,
+            sprite: 5,
+            depth: 0,
+            blend: 0xFF_FFFF,
+            visible: true,
+        };
+        let leader = |at, net| {
+            Message::MirrorLeaders(
+                MirrorLeaders::split(p, at, &[MirrorLeader::new(3, Some(net), 0.0, 0.0)]).remove(0),
+            )
+        };
+        let looks = |of| Message::MirrorLooks(MirrorLooks::split(of, &[look]).remove(0));
+        let mut inbox = Inbox::default();
+        for f in MirrorFrame::split(p, 10, &[], &[], None) {
+            inbox.push(p, true, Message::MirrorFrame(f));
+        }
+        inbox.push(p, false, looks(p));
+        inbox.push(p, false, leader(10, 9));
+        inbox.menu_frame();
+        assert_eq!(
+            inbox.take(),
+            vec![looks(p), leader(10, 9)],
+            "looks and leaders stay"
+        );
+        // The last run's leader change, the partner's `RunLeft`, then its next
+        // run's.
+        let mut inbox = Inbox::default();
+        inbox.push(p, false, leader(10, 9));
+        inbox.push(other, false, looks(other));
+        inbox.menu_frame();
+        inbox.run_left(p);
+        inbox.push(p, false, looks(p));
+        inbox.push(p, false, leader(5_000, 12));
+        inbox.menu_frame();
+        let kept = inbox.take();
+        assert_eq!(
+            kept.len(),
+            3,
+            "another peer's and the next run's stay: {kept:?}"
+        );
+        assert!(kept.contains(&leader(5_000, 12)));
+        assert!(
+            !kept.contains(&leader(10, 9)),
+            "the old run's leader change went"
+        );
+    }
+
+    /// The viewer's tables `proxy_writes` reads.
+    #[derive(Default)]
+    struct Viewer {
+        proxies: HashMap<u16, Proxy>,
+        draw_view: draw::ViewerDraw,
+        ship_parts: HashSet<u32>,
+    }
+
+    impl Viewer {
+        fn writes(
+            &mut self,
+            frame: &[Shown],
+            fade: &fade::FadeView,
+            dt_s: f64,
+        ) -> Vec<Option<ProxyWrite>> {
+            let (p, v, s) = (&mut self.proxies, &self.draw_view, &self.ship_parts);
+            proxy_writes(p, v, s, frame, fade, dt_s, |_| ())
+        }
+    }
+
+    /// The tables `object_classes` reads.
+    #[derive(Default)]
+    struct Tables {
+        families: HashMap<u32, bool>,
+        gui: HashSet<u32>,
+        aids: HashSet<u32>,
+        lineage: HashSet<(usize, u32)>,
+    }
+
+    fn shown(key: u16, object: u16, sprite: i32, visible: bool) -> Shown {
+        Shown {
+            key,
+            at: 0,
+            look: MirrorLook {
+                key,
+                object,
+                sprite,
+                depth: -5,
+                blend: 0x00FF_FFFF,
+                visible,
+            },
+            x: 1.0,
+            y: 2.0,
+            angle: 0.0,
+            frame: 0.0,
+            xscale: 1.0,
+            yscale: 1.0,
+            alpha: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_frames_proxy_writes_are_as_each_proxys_own_lookup_gave_them() {
+        let mut st = Viewer::default();
+        // Object 40 draws with its own code here, object 41 does not.
+        st.draw_view.on_message(MirrorDraw::Drawn {
+            peer: PeerId(1),
+            objects: vec![(40, 40)],
+        });
+        st.draw_view.on_message(MirrorDraw::Names {
+            peer: PeerId(1),
+            object: 40,
+            safe: true,
+            names: Vec::new(),
+            settled: true,
+        });
+        let proxy = |id: f64, sprite: Option<i32>, depth: Option<i32>, object: u16| Proxy {
+            id: Some(ndml_sdk::Value::Real(id)),
+            sprite,
+            depth,
+            object,
+            ..Proxy::default()
+        };
+        st.proxies
+            .insert(1, proxy(100_001.0, Some(7), Some(-5), 41));
+        st.proxies.insert(2, proxy(100_002.0, None, None, 40));
+        st.proxies
+            .insert(3, proxy(100_003.0, Some(-1), Some(-5), 41));
+        st.proxies.insert(
+            4,
+            Proxy {
+                id: None,
+                ..Proxy::default()
+            },
+        );
+        let frame = [
+            shown(1, 41, 7, true),  // its look as written: nothing but the pose
+            shown(2, 40, -1, true), // new: sprite and depth; no sprite, own code
+            shown(3, 41, -1, true), // no sprite and no code: not drawn
+            shown(4, 41, 7, true),  // no instance yet
+            shown(5, 41, 7, true),  // no proxy yet
+            shown(1, 41, 8, false), // another sprite; hidden on the owner
+        ];
+        let off = fade::FadeView::new(0, None, None, 1000.0);
+        let w = st.writes(&frame, &off, 1.0 / 60.0);
+        let got: Vec<Option<(bool, bool, bool)>> = w
+            .iter()
+            .map(|w| w.as_ref().map(|w| (w.sprite, w.depth, w.drawable)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Some((false, false, true)),
+                Some((true, true, true)),
+                Some((false, false, false)),
+                None,
+                None,
+                Some((true, false, false)),
+            ]
+        );
+        assert_eq!(
+            w[1].as_ref().map(|w| w.id.clone()),
+            Some(ndml_sdk::Value::Real(100_002.0))
+        );
+    }
+
+    /// Partner Fade goes on the alpha written, never on a ship part's.
+    #[test]
+    fn partner_fade_is_on_the_alpha_written_but_not_a_ship_parts() {
+        use fade::{FadeView, NEAR};
+        let mut st = Viewer::default();
+        st.ship_parts.insert(41);
+        for (key, object) in [(1u16, 40u16), (2, 41)] {
+            st.proxies.insert(
+                key,
+                Proxy {
+                    id: Some(ndml_sdk::Value::Real(100_000.0 + f64::from(key))),
+                    object,
+                    ..Proxy::default()
+                },
+            );
+        }
+        let owner = 0.5;
+        let mut half = shown(1, 40, 7, true);
+        half.alpha = owner;
+        let frame = [half, shown(2, 41, 7, true)];
+        let alphas = |w: &[Option<ProxyWrite>]| -> Vec<f64> {
+            w.iter()
+                .map(|w| w.as_ref().map_or(-1.0, |w| w.alpha))
+                .collect()
+        };
+        let dt = 1.0 / 60.0;
+        let even = FadeView::new(35, None, None, 1000.0);
+        let got = alphas(&st.writes(&frame, &even, dt));
+        assert!((got[0] - owner * 0.65).abs() < 1e-9, "{got:?}");
+        assert!((got[1] - 1.0).abs() < 1e-12, "a ship part: {got:?}");
+        // Near only, the ship far away: back to full, eased from 0.65.
+        let far = FadeView::new(35, Some(NEAR), Some((9000.0, 9000.0)), 1000.0);
+        let got = alphas(&st.writes(&frame, &far, dt));
+        let step = dt / fade::EASE_S;
+        assert!((got[0] - owner * (0.65 + step)).abs() < 1e-9, "{got:?}");
+        assert!((got[1] - 1.0).abs() < 1e-12);
+        // Off: as the owner drew it, at once.
+        let off = FadeView::new(0, Some(NEAR), None, 1000.0);
+        let got = alphas(&st.writes(&frame, &off, dt));
+        assert_eq!(got, [owner, 1.0]);
+    }
+
+    #[test]
+    fn the_object_table_answers_as_the_tables_it_is_made_of() {
+        let mut st = Tables::default();
+        st.families.insert(10, true);
+        st.families.insert(11, false);
+        st.families.insert(12, true);
+        st.gui.insert(12);
+        st.aids.insert(10);
+        st.lineage.insert((0xA000, 11));
+        st.lineage.insert((0xB000, 300));
+        let table = object_classes(
+            &st.families,
+            &st.gui,
+            &st.aids,
+            &st.lineage,
+            [230, 12].into_iter(),
+        );
+        // A byte for every object up to the highest named, none beyond.
+        assert_eq!(table.len(), 301);
+        for o in 0..400u32 {
+            let c = table.get(o as usize).copied().unwrap_or(0);
+            assert_eq!(c & class::KNOWN != 0, st.families.contains_key(&o), "{o}");
+            assert_eq!(
+                c & class::FAMILY != 0,
+                st.families.get(&o) == Some(&true),
+                "{o}"
+            );
+            assert_eq!(c & class::GUI != 0, st.gui.contains(&o), "{o}");
+            assert_eq!(c & class::AID != 0, st.aids.contains(&o), "{o}");
+            assert_eq!(c & class::SKIP != 0, o == 230 || o == 12, "{o}");
+            assert_eq!(
+                c & class::LINEAGE != 0,
+                st.lineage.iter().any(|&(_, l)| l == o),
+                "{o}"
+            );
+        }
+    }
 
     /// The steps at which owner frames go, from the steps' times.
     fn sent(times: &[u32]) -> Vec<u32> {
@@ -854,6 +1291,26 @@ mod tests {
         r.on_frame(60_100, 2, &[]);
         assert!(r.shown(60_101).is_empty());
         assert!(r.is_empty());
+    }
+
+    /// The run's end leaves a receiver as a new one with the same settings.
+    #[test]
+    fn a_cleared_receiver_is_a_new_one_with_its_settings() {
+        let mut s = Sender::default();
+        let mut r = Receiver {
+            carry_ms: Some(700),
+            ..Receiver::default()
+        };
+        feed(&mut r, &mut s, &[(1000, 0.0), (1033, 10.0)]);
+        let _ = r.shown(1033);
+        let _ = r.shown(1040);
+        let _ = r.shown(1900);
+        r.clear();
+        let fresh = Receiver {
+            carry_ms: Some(700),
+            ..Receiver::default()
+        };
+        assert_eq!(format!("{r:?}"), format!("{fresh:?}"));
     }
 
     #[test]
@@ -1120,20 +1577,21 @@ mod tests {
         assert!((x - reach).abs() < 0.6, "coasted to {x}, not {reach}");
     }
 
+    /// The run's end drops the poses held through the partner's silence, and
+    /// its keys start again with their looks.
     #[test]
-    fn a_new_run_drops_the_held_poses_and_keeps_the_looks() {
+    fn the_runs_end_drops_the_held_poses_and_the_looks() {
         let mut s = Sender::default();
         let mut r = Receiver::default();
         feed(&mut r, &mut s, &[(1000, 0.0), (1033, 10.0)]);
         // The partner went quiet; its pose is held.
         assert_eq!(r.shown(1500).len(), 1);
-        r.new_run();
+        r.clear();
         assert!(r.shown(1517).is_empty(), "nothing of the last run drawn");
-        // The same key's next frame draws again with the look sent before.
-        let (e, l) = s.frame(&[read(1, 10, 20.0)]);
-        assert!(l.is_empty(), "the look is not sent again");
-        r.on_frame(1600, 1, &e);
-        assert_eq!(r.shown(1600).len(), 1);
+        // The partner's run ended too: its keys start again, looks sent.
+        let mut s = Sender::default();
+        feed(&mut r, &mut s, &[(1600, 20.0), (1633, 30.0)]);
+        assert_eq!(r.shown(1633).len(), 1);
     }
 
     /// Owner frames of one instance (1, object 10): (owner time, x) each.

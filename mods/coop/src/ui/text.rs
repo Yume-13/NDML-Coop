@@ -176,7 +176,9 @@ pub mod en {
     pub const COOP_ROW: &str = "Co-op";
     pub const COOP_TITLE: &str = "CO-OP";
     pub const LAN_TITLE: &str = "CODES AND LAN";
+    pub const PARTNER_TITLE: &str = "PARTNER ON SCREEN";
     pub const BACK: &str = "Back";
+    pub const ON: &str = "On";
     pub const OFF: &str = "Off";
     pub const NOT_YET: &str =
         "Steam co-op is not available yet. Use Codes and LAN to play together.";

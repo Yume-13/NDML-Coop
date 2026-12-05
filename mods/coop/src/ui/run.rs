@@ -534,18 +534,16 @@ pub fn down_alert(partner: Option<&str>) -> String {
 }
 
 /// The pause screen's last row in a co-op run and its question (co-op runs
-/// are not saved). A host leaving ends the partner's run too.
+/// are not saved). Either player leaving ends the partner's run too.
 #[must_use]
-pub fn leave_run(partner: &str, linked: bool, at_gate: bool, host: bool) -> (String, String) {
+pub fn leave_run(partner: &str, linked: bool, at_gate: bool) -> (String, String) {
     if linked {
         (
             "Leave Co-op Run".into(),
             if at_gate {
                 "Leave this co-op run?".into()
-            } else if host {
-                format!("Leave this co-op run? {partner}'s run ends too.")
             } else {
-                format!("Leave this co-op run? {partner} keeps playing.")
+                format!("Leave this co-op run? {partner}'s run ends too.")
             },
         )
     } else {
@@ -1032,7 +1030,7 @@ impl RunMessages {
             ui.pause = Some(p);
             ui.bars.push(b);
             if let Some(p) = &mut ui.pause {
-                p.quit = Some(leave_run(name, false, false, false));
+                p.quit = Some(leave_run(name, false, false));
             }
             self.finish(&mut ui);
             return ui;
@@ -1156,7 +1154,6 @@ fn pause_rows_text(f: &RunFacts<'_>, waiting: bool, ui: &mut RunUi) {
         f.partner,
         (f.linked || waiting) && !f.separate,
         at_gate,
-        f.host,
     ));
     let p = ui.pause.get_or_insert(PauseText {
         row0: None,
@@ -1370,18 +1367,16 @@ mod tests {
         );
     }
 
-    /// The leave question: at the start gate it names nobody; in the run the
-    /// joining player's says the host keeps playing and the host's that the
-    /// partner's run ends too; after the partner has gone, the plain quit.
+    /// The leave question: at the start gate it names nobody; in the run both
+    /// sides say the partner's run ends too; after the partner has gone, the
+    /// plain quit.
     #[test]
     fn the_leave_question_says_what_happens_to_the_partners_run() {
         let sw = Switches::default();
         let t0 = Instant::now();
         let quit = |ui: RunUi| ui.pause.and_then(|p| p.quit).map(|q| q.1);
-        for (host, on) in [
-            (false, "Leave this co-op run? Sam keeps playing."),
-            (true, "Leave this co-op run? Sam's run ends too."),
-        ] {
+        let on = "Leave this co-op run? Sam's run ends too.";
+        for host in [false, true] {
             let mut m = RunMessages::default();
             let held = RunFacts {
                 paused: true,
@@ -1787,23 +1782,14 @@ mod tests {
             "Sam is ready and waiting for you. (no countdown)"
         );
         assert_eq!(
-            leave_run("Sam", true, false, false).1,
-            "Leave this co-op run? Sam keeps playing."
-        );
-        assert_eq!(
-            leave_run("Sam", true, false, true).1,
+            leave_run("Sam", true, false).1,
             "Leave this co-op run? Sam's run ends too."
         );
-        for host in [false, true] {
-            assert_eq!(
-                leave_run("Sam", true, true, host).1,
-                "Leave this co-op run?"
-            );
-            assert_eq!(
-                leave_run("Sam", false, false, host).1,
-                "Quit this run? Co-op runs are not saved."
-            );
-        }
+        assert_eq!(leave_run("Sam", true, true).1, "Leave this co-op run?");
+        assert_eq!(
+            leave_run("Sam", false, false).1,
+            "Quit this run? Co-op runs are not saved."
+        );
     }
 
     /// Messages whose "Co-op with Sam" note is over, and a time after it.

@@ -39,6 +39,8 @@ use super::xp::{ClientXp, HostXp, XpRead, XpStep};
 use crate::net::Out;
 use crate::ui::run::{CountKind, CountView, SessionEvent, SessionFacts, SharedPause, UpgradeWait};
 
+#[cfg(test)]
+mod game_model;
 mod state_sync;
 
 /// One game frame (the run tick runs at 60 steps per second).
@@ -218,6 +220,19 @@ fn one(p: PeerId) -> PeerSet {
     [p].into_iter().collect()
 }
 
+/// What one down of this ship leaves, replaced whole at each new death
+/// ([`Rules::death`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PerDown {
+    /// A respawn timed by this game alone (nobody confirmed its report).
+    solo_respawn: Option<Duration>,
+    /// A joining game's ship came back on its own clock before the host's
+    /// `Respawned`. A game over before that word ends the run here too.
+    back_untold: bool,
+    /// The respawn alert's number last told.
+    respawn_told: Option<u8>,
+}
+
 /// The session rules of one run.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // independent flags of one run
@@ -248,16 +263,17 @@ pub struct Rules {
     done_sent: Option<u16>,
     goto_sent: Option<u64>,
     owed_since: Option<u64>,
+    /// Held on the card at a link's return ([`Self::return_round`]).
+    held_at_return: bool,
+    /// The round announced at a return while held after choosing.
+    return_round: Option<u16>,
     // Downed.
     respawn: RespawnRules,
     down: Ship,
     force_death: bool,
     game_over_seen: bool,
-    /// A respawn timed by this game alone (nobody confirmed its report).
-    solo_respawn: Option<Duration>,
-    /// A joining game's ship came back on its own clock before the host's
-    /// `Respawned`.
-    back_untold: bool,
+    /// What this ship's last down left (replaced whole at its next death).
+    this_down: PerDown,
     game_time: Duration,
     control: Option<bool>,
     // XP.
@@ -306,8 +322,6 @@ pub struct Rules {
     rtt: Duration,
     /// The latest time an entry point was called with.
     now: Option<Instant>,
-    /// The respawn alert's number last told.
-    respawn_told: Option<u8>,
     /// Ataraxia: the round held without a screen, and whether Space asked for one.
     ataraxia_round: Option<u16>,
     choose_own: bool,
@@ -342,12 +356,13 @@ impl Rules {
             done_sent: None,
             goto_sent: None,
             owed_since: None,
+            held_at_return: false,
+            return_round: None,
             respawn: RespawnRules::new(PeerSet::EMPTY, respawn),
             down: Ship::Up,
             force_death: false,
             game_over_seen: false,
-            solo_respawn: None,
-            back_untold: false,
+            this_down: PerDown::default(),
             game_time: Duration::ZERO,
             control: None,
             host_xp: HostXp::default(),
@@ -378,7 +393,6 @@ impl Rules {
             quiet: None,
             rtt: Duration::ZERO,
             now: None,
-            respawn_told: None,
             ataraxia_round: None,
             choose_own: false,
             start_screen: None,
@@ -395,6 +409,13 @@ impl Rules {
     #[must_use]
     pub fn active(&self) -> bool {
         self.active
+    }
+
+    /// This game is the host: the role latched while linked, kept through a
+    /// link that is down.
+    #[must_use]
+    pub fn is_host(&self) -> bool {
+        self.is_host
     }
 
     /// The partner left this run for good: its rounds and messages are ignored.
@@ -466,6 +487,12 @@ impl Rules {
     /// The link's round trip, as measured (each run tick).
     pub fn set_rtt(&mut self, rtt: Duration) {
         self.rtt = rtt;
+    }
+
+    /// The round trip the machine holds.
+    #[must_use]
+    pub fn rtt(&self) -> Duration {
+        self.rtt
     }
 
     /// A count before play resumes is running.
@@ -629,6 +656,7 @@ impl Rules {
         // A game whose run is over holds nobody.
         let over = self.run_ended();
         let on_menu = self.pause.holds(self.me) && !self.close_sent && !over;
+        self.held_at_return = self.screen == Screen::Held && !over;
         self.pause = PauseGate::new(self.peers);
         self.pause_since = None;
         self.pause_request = None;
@@ -683,7 +711,7 @@ impl Rules {
                 peer: self.me,
                 respawn_ms: 0,
             });
-            self.score_last_word();
+            self.score_last_word(now);
             self.bcast(Message::GameOver);
             return;
         }
@@ -693,6 +721,7 @@ impl Rules {
             // else the confirmed one.
             let gt = self.game_time;
             let left = self
+                .this_down
                 .solo_respawn
                 .take()
                 .map(|at| at.saturating_sub(gt))
@@ -746,10 +775,17 @@ impl Rules {
                 self.on_upgrade_done(from, peer, round, count);
             }
             Message::UpgradeChoosing { peer, round } => self.on_upgrade_choosing(peer, round),
-            Message::Downed { peer, respawn_ms } => self.on_downed(peer, respawn_ms),
+            Message::Downed { peer, respawn_ms } => self.on_downed(peer, respawn_ms, now),
             Message::Respawned { peer } => {
-                if self.active && !self.seq() && self.respawn.respawned(peer) {
-                    self.respawned(peer);
+                if self.active && !self.seq() {
+                    if self.respawn.respawned(peer) {
+                        self.respawned(peer);
+                    } else if peer == self.me && std::mem::take(&mut self.this_down.back_untold) {
+                        // Back on this game's own clock already: nothing to do.
+                        log::info!(
+                            "co-op rules: the host's word on this ship's respawn (back already)"
+                        );
+                    }
                 }
             }
             Message::GameOver => {
@@ -952,6 +988,7 @@ impl Rules {
     }
 
     /// `peer` chooses again in `round`. The host relays it while the round is open.
+    /// A joining game takes every relay, its own included, in the host's order.
     fn on_upgrade_choosing(&mut self, peer: PeerId, round: u16) {
         if !self.active {
             return;
@@ -978,9 +1015,14 @@ impl Rules {
                     },
                 );
             }
-        } else if peer != self.me && self.upgrade.undone(peer, round) {
+        } else if self.upgrade.undone(peer, round) {
+            // This game's own when the host took its done before its choosing.
             self.picks.retain(|(p, _)| *p != peer);
-            log::info!("co-op rules: {peer} chooses in round {round} after all; the round waits");
+            if peer != self.me {
+                log::info!(
+                    "co-op rules: {peer} chooses in round {round} after all; the round waits"
+                );
+            }
         }
     }
 
@@ -997,6 +1039,7 @@ impl Rules {
                     self.picks.clear();
                     self.goto_sent = None;
                     self.owed_since = None;
+                    self.return_round = std::mem::take(&mut self.held_at_return).then_some(r);
                     if let Some(p) = self.proposed.take()
                         && self.done_sent == Some(p)
                         && p != r
@@ -1040,7 +1083,7 @@ impl Rules {
         }
     }
 
-    fn on_downed(&mut self, peer: PeerId, respawn_ms: u32) {
+    fn on_downed(&mut self, peer: PeerId, respawn_ms: u32, now: Instant) {
         if !self.active {
             return;
         }
@@ -1048,7 +1091,7 @@ impl Rules {
             // The reporter's ship is already down and waits for an answer.
             let at =
                 (respawn_ms > 0).then(|| self.game_time + ndml_net::time::from_wire_ms(respawn_ms));
-            self.host_downed(peer, at);
+            self.host_downed(peer, at, now);
         } else {
             if peer == self.me && !matches!(self.down, Ship::Down { .. }) {
                 // Each game reports its own down: the host's word for a ship
@@ -1071,8 +1114,8 @@ impl Rules {
     }
 
     /// Host: `peer` went down (`at`: a respawn time it brought back from a
-    /// lost link).
-    fn host_downed(&mut self, peer: PeerId, at: Option<Duration>) -> DownOutcome {
+    /// lost link) at `now`.
+    fn host_downed(&mut self, peer: PeerId, at: Option<Duration>, now: Instant) -> DownOutcome {
         let gt = self.game_time;
         let out = match at {
             Some(at) => self.respawn.downed_until(peer, at),
@@ -1098,7 +1141,7 @@ impl Rules {
                     peer,
                     respawn_ms: 0,
                 });
-                self.score_last_word();
+                self.score_last_word(now);
                 self.bcast(Message::GameOver);
                 self.on_game_over();
             }
@@ -1123,7 +1166,7 @@ impl Rules {
         }
         self.force_death = true;
         if matches!(self.down, Ship::Down { .. } | Ship::Reviving { .. })
-            || (self.down == Ship::Up && std::mem::take(&mut self.back_untold))
+            || (self.down == Ship::Up && std::mem::take(&mut self.this_down.back_untold))
         {
             // Back on its own clock but down on the host's count: the host's word holds.
             self.down = Ship::Dying { applied: false };
@@ -1159,10 +1202,6 @@ impl Rules {
 
     fn respawned(&mut self, peer: PeerId) {
         if peer == self.me {
-            if std::mem::take(&mut self.back_untold) {
-                log::info!("co-op rules: the host's word on this ship's respawn (back already)");
-                return;
-            }
             if !matches!(self.down, Ship::Down { .. }) {
                 // Up already: a second revive would teleport a flying ship.
                 log::info!("co-op rules: told this ship respawned, but it is not down; ignored");
@@ -1325,12 +1364,14 @@ impl Rules {
     }
 
     /// `gotoUpgradeDeferred` ran: an upgrade screen opened. True for the first
-    /// screen of a round the partner opened here.
+    /// screen of a round the partner opened here, or the screen the release of
+    /// this player's card chains into for that round.
     pub fn upgrade_opened(&mut self) -> bool {
         if !self.active || self.screen == Screen::Choosing {
             return false;
         }
         let was_held = self.screen == Screen::Held;
+        let was_releasing = matches!(self.screen, Screen::Releasing(_));
         self.screen = Screen::Choosing;
         let expected = self.goto_sent.take().is_some();
         let own = std::mem::take(&mut self.choose_own);
@@ -1344,6 +1385,11 @@ impl Rules {
         }
         if self.respawn.is_game_over() {
             return false;
+        }
+        if was_releasing && self.upgrade.active().is_some() && self.upgrade.is_waiting_on(self.me) {
+            // The released card chained into a screen for the round this
+            // player still owes: it fades in with its picks held.
+            return true;
         }
         if !matches!(self.down, Ship::Up) {
             // A ship out of play opens no round: a screen here is a released card's chain.
@@ -1417,6 +1463,8 @@ impl Rules {
         if self.is_down() {
             return Death::Down;
         }
+        // A new death: nothing of the last down carries into it.
+        self.this_down = PerDown::default();
         if self.alone() {
             return if self.partner_away() {
                 self.down_while_away()
@@ -1425,7 +1473,7 @@ impl Rules {
             };
         }
         if self.is_host {
-            if self.host_downed(self.me, None) == DownOutcome::GameOver {
+            if self.host_downed(self.me, None, now) == DownOutcome::GameOver {
                 return Death::Die;
             }
             self.down = Ship::Down { reported: None };
@@ -1461,7 +1509,7 @@ impl Rules {
             respawn.as_secs()
         );
         self.down = Ship::Down { reported: None };
-        self.solo_respawn = Some(self.game_time + respawn);
+        self.this_down.solo_respawn = Some(self.game_time + respawn);
         self.events.push(SessionEvent::Down);
         Death::Down
     }
@@ -1657,7 +1705,7 @@ impl Rules {
         let gt = self.game_time;
         self.respawn
             .remaining(self.me, gt)
-            .or_else(|| self.solo_respawn.map(|at| at.saturating_sub(gt)))
+            .or_else(|| self.this_down.solo_respawn.map(|at| at.saturating_sub(gt)))
     }
 
     /// The downed player's 3, 2, 1 before its ship's return, on the respawn clock.
@@ -1667,13 +1715,13 @@ impl Rules {
         } else {
             None
         };
-        if n != self.respawn_told {
+        if n != self.this_down.respawn_told {
             if let Some(n) = n {
                 log::info!("co-op rules: respawn alert: {n}");
                 self.events
                     .push(SessionEvent::CountTick(CountKind::Respawn, n));
             }
-            self.respawn_told = n;
+            self.this_down.respawn_told = n;
         }
     }
 
@@ -1861,7 +1909,7 @@ impl Rules {
             if self.alone() {
                 // Nobody to confirm: the own timer (the partner left, it did
                 // not die).
-                self.solo_respawn = Some(self.game_time + self.cfg.respawn);
+                self.this_down.solo_respawn = Some(self.game_time + self.cfg.respawn);
                 self.down = Ship::Down { reported: None };
             } else if now.saturating_duration_since(at) >= DOWN_RESEND {
                 self.down = Ship::Down {
@@ -1891,10 +1939,14 @@ impl Rules {
             self.respawn.respawned(self.me);
             log::info!("co-op rules: this ship's respawn time came on this game's clock");
             self.respawned(self.me);
-            self.back_untold = true;
+            self.this_down.back_untold = true;
         }
-        if self.solo_respawn.is_some_and(|at| self.game_time >= at) {
-            self.solo_respawn = None;
+        if self
+            .this_down
+            .solo_respawn
+            .is_some_and(|at| self.game_time >= at)
+        {
+            self.this_down.solo_respawn = None;
             if matches!(self.down, Ship::Down { .. }) {
                 self.respawned(self.me);
             }
@@ -1949,12 +2001,12 @@ impl Rules {
 
     /// Host, just before `GameOver`: the score as it is now, so the end
     /// screens read the same numbers.
-    fn score_last_word(&mut self) {
+    fn score_last_word(&mut self, now: Instant) {
         if !self.is_host {
             return;
         }
         if let Some(s) = self.last_score
-            && let Some(m) = self.host_score.last_word(s, Instant::now())
+            && let Some(m) = self.host_score.last_word(s, now)
         {
             self.bcast(m);
             self.score_sent = Some(s);
@@ -1999,7 +2051,7 @@ impl Rules {
     }
 
     fn direct(&mut self, o: &Observed, actions: &mut Vec<Action>) {
-        if self.direct_screen(actions) {
+        if self.direct_screen(o, actions) {
             return;
         }
         let f = self.frame;
@@ -2058,25 +2110,40 @@ impl Rules {
     }
 
     /// The upgrade screen's own states. True when it decided this frame.
-    fn direct_screen(&mut self, actions: &mut Vec<Action>) -> bool {
+    fn direct_screen(&mut self, o: &Observed, actions: &mut Vec<Action>) -> bool {
         let f = self.frame;
+        if self.screen != Screen::Held {
+            self.held_at_return = false;
+        }
         match self.screen {
             Screen::Choosing => {
                 self.goto_sent = None;
                 true
             }
             Screen::Held => {
+                let mut own_screen = false;
                 if let Some(r) = self.open_round().filter(|_| self.i_owe()) {
-                    // A round opened while held after choosing (the host's,
-                    // announced at a return): this player chose already.
-                    self.local_done(r);
+                    if self.return_round == Some(r) || o.ataraxia || !self.can_choose(o) {
+                        // The round announced at a return, or nothing to choose.
+                        self.local_done(r);
+                    } else {
+                        // A new round: the card goes for this player's own screen.
+                        log::info!(
+                            "co-op rules: upgrade round {r} opened while on the card; the card goes for this player's own screen"
+                        );
+                        own_screen = true;
+                    }
                 }
                 let waits = self.others_choosing()
                     || self.pending_open()
                     || self.others_hold()
                     || self.resuming()
                     || (!self.alone() && self.open_round().is_some());
-                if !self.run_ended() && waits {
+                if own_screen {
+                    actions.push(Action::ReleaseUpgrade);
+                    self.screen = Screen::Releasing(f);
+                    self.release_retries = 0;
+                } else if !self.run_ended() && waits {
                     if self.to_pause_screen {
                         // The pause key: the card goes; `direct` then holds
                         // this game on its pause screen.
@@ -2112,6 +2179,12 @@ impl Rules {
         }
     }
 
+    /// A level to take and the control to take it (the downed recipe holds
+    /// `playerControl` at 0: not a reason here).
+    fn can_choose(&self, o: &Observed) -> bool {
+        o.levelup.is_some_and(|l| l >= 1.0) && (self.control != Some(false) || self.is_down())
+    }
+
     /// A round is open and this player has not chosen. A downed player
     /// with levels chooses too ([`Self::lifts_control`]).
     fn direct_choose(&mut self, r: u16, o: &Observed, mine: bool, actions: &mut Vec<Action>) {
@@ -2122,10 +2195,7 @@ impl Rules {
                 return;
             }
         }
-        // The downed recipe holds `playerControl` at 0: not a reason here.
-        let can =
-            o.levelup.is_some_and(|l| l >= 1.0) && (self.control != Some(false) || self.is_down());
-        if !can {
+        if !self.can_choose(o) {
             log::info!("co-op rules: nothing to choose in round {r}; waiting for the partner");
             self.local_done(r);
             return;
@@ -2231,7 +2301,7 @@ impl Rules {
             let left = self
                 .respawn
                 .remaining(self.me, gt)
-                .or_else(|| self.solo_respawn.map(|at| at.saturating_sub(gt)))
+                .or_else(|| self.this_down.solo_respawn.map(|at| at.saturating_sub(gt)))
                 .unwrap_or(self.cfg.respawn);
             s.me_down = Some(ceil_secs(left));
         }
@@ -2249,6 +2319,9 @@ impl Rules {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use super::game_model::{Leave, Left, UpgradeGame, answer};
     use super::*;
 
     const HOST: PeerId = PeerId::HOST;
@@ -2273,11 +2346,11 @@ mod tests {
         }
     }
 
-    /// The run's world, as each game observes it.
+    /// The run's world, as each game observes it, with no level waiting.
     fn running() -> Observed {
         Observed {
             gameplay: true,
-            levelup: Some(1.0),
+            levelup: Some(0.0),
             ..Observed::default()
         }
     }
@@ -2289,6 +2362,439 @@ mod tests {
         }
     }
 
+    /// When a frame's messages reach the other game ([`Pair::frame`]).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Order {
+        /// Both frames run, then every message is delivered.
+        Late,
+        /// The host's frame and its messages, then the joining game's frame.
+        HostWordFirst,
+        /// The joining game's frame and its messages, then the host's frame.
+        ClientWordFirst,
+    }
+
+    thread_local! {
+        /// The order every `Pair` made on this thread uses.
+        static ORDER: Cell<Order> = const { Cell::new(Order::Late) };
+    }
+
+    /// Every test of this module in `order`; the names of those that fail.
+    fn failing_in(order: Order) -> Vec<&'static str> {
+        let mut failed = Vec::new();
+        for (name, test) in EVERY_TEST {
+            ORDER.with(|o| o.set(order));
+            let r = std::panic::catch_unwind(test);
+            ORDER.with(|o| o.set(Order::Late));
+            if r.is_err() {
+                failed.push(name);
+            }
+        }
+        failed
+    }
+
+    #[test]
+    fn every_test_with_the_hosts_word_first() {
+        assert_eq!(failing_in(Order::HostWordFirst), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn every_test_with_the_clients_word_first() {
+        assert_eq!(failing_in(Order::ClientWordFirst), Vec::<&str>::new());
+    }
+
+    /// The test functions in `src`, one after each `#[test]` line.
+    fn test_names(src: &str) -> Vec<&str> {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut out = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            if l.trim() != "#[test]" {
+                continue;
+            }
+            let name = lines[i + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !(l.is_empty() || l.starts_with("#[") || l.starts_with("//")))
+                .and_then(|l| l.strip_prefix("fn "))
+                .and_then(|l| l.split('(').next())
+                .unwrap_or_else(|| {
+                    panic!("no fn after the #[test] at line {} of the tests", i + 1)
+                });
+            out.push(name);
+        }
+        out
+    }
+
+    /// [`EVERY_TEST`] is every test of this module but the runners.
+    #[test]
+    fn every_test_is_run_in_every_order() {
+        let sample = "    #[test]\n    #[should_panic(expected = \"x\")]\n    /// Doc.\n    fn a() {}\n\
+                      // \"#[test]\" in a string or a comment is not one\n    #[test]\n    fn b() {}\n";
+        assert_eq!(test_names(sample), ["a", "b"]);
+        let src = include_str!("machine.rs");
+        let tests = src.split_once("\nmod tests {").map_or("", |(_, t)| t);
+        let mut found: Vec<&str> = test_names(tests)
+            .into_iter()
+            .filter(|n| !n.starts_with("every_test_"))
+            .collect();
+        found.sort_unstable();
+        let mut listed: Vec<&str> = EVERY_TEST.iter().map(|(n, _)| *n).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, found);
+    }
+
+    /// Every test of this module but the runners, for [`failing_in`].
+    const EVERY_TEST: [(&str, fn()); 91] = [
+        ("solo_runs_do_nothing", solo_runs_do_nothing),
+        (
+            "a_pause_holds_both_until_both_resume",
+            a_pause_holds_both_until_both_resume,
+        ),
+        (
+            "client_pause_goes_through_the_host",
+            client_pause_goes_through_the_host,
+        ),
+        (
+            "both_pressing_pause_at_once_is_one_pause",
+            both_pressing_pause_at_once_is_one_pause,
+        ),
+        (
+            "a_partner_leaving_on_its_menu_is_out_of_the_pause",
+            a_partner_leaving_on_its_menu_is_out_of_the_pause,
+        ),
+        (
+            "a_pause_is_never_given_up_by_time",
+            a_pause_is_never_given_up_by_time,
+        ),
+        (
+            "a_client_resuming_last_is_not_paused_again_before_the_relay",
+            a_client_resuming_last_is_not_paused_again_before_the_relay,
+        ),
+        (
+            "the_hosts_player_pausing_again_while_the_clients_resume_is_in_flight_pauses_the_client",
+            the_hosts_player_pausing_again_while_the_clients_resume_is_in_flight_pauses_the_client,
+        ),
+        (
+            "a_resume_in_flight_never_leaves_a_later_pause_open",
+            a_resume_in_flight_never_leaves_a_later_pause_open,
+        ),
+        (
+            "pause_and_upgrade_rounds_compose",
+            pause_and_upgrade_rounds_compose,
+        ),
+        ("focus_loss_can_be_ignored", focus_loss_can_be_ignored),
+        (
+            "the_mods_own_pauses_are_not_a_players",
+            the_mods_own_pauses_are_not_a_players,
+        ),
+        (
+            "the_start_gates_own_screen_does_not_fade_in_whatever_the_order",
+            the_start_gates_own_screen_does_not_fade_in_whatever_the_order,
+        ),
+        (
+            "shared_upgrade_screen_waits_for_both",
+            shared_upgrade_screen_waits_for_both,
+        ),
+        (
+            "client_open_and_fast_choice_merge_on_the_host",
+            client_open_and_fast_choice_merge_on_the_host,
+        ),
+        (
+            "nothing_to_choose_holds_on_the_pause_screen",
+            nothing_to_choose_holds_on_the_pause_screen,
+        ),
+        (
+            "the_held_card_waits_however_long",
+            the_held_card_waits_however_long,
+        ),
+        (
+            "nobody_marks_the_partner_done",
+            nobody_marks_the_partner_done,
+        ),
+        (
+            "held_on_the_card_the_pause_key_waits_on_the_pause_screen",
+            held_on_the_card_the_pause_key_waits_on_the_pause_screen,
+        ),
+        (
+            "esc_in_the_count_on_the_card_takes_both_to_the_pause_screen",
+            esc_in_the_count_on_the_card_takes_both_to_the_pause_screen,
+        ),
+        (
+            "pause_is_turned_down_during_a_round",
+            pause_is_turned_down_during_a_round,
+        ),
+        (
+            "a_partner_leaving_releases_everything",
+            a_partner_leaving_releases_everything,
+        ),
+        (
+            "a_resume_inside_a_cut_never_leaves_a_game_paused",
+            a_resume_inside_a_cut_never_leaves_a_game_paused,
+        ),
+        (
+            "a_client_pause_resumed_inside_a_cut_never_leaves_a_game_paused",
+            a_client_pause_resumed_inside_a_cut_never_leaves_a_game_paused,
+        ),
+        (
+            "still_on_the_menu_at_the_return_pauses_both_again",
+            still_on_the_menu_at_the_return_pauses_both_again,
+        ),
+        (
+            "an_upgrade_round_across_a_cut_holds_nobody",
+            an_upgrade_round_across_a_cut_holds_nobody,
+        ),
+        (
+            "the_hosts_round_reaches_the_returning_game",
+            the_hosts_round_reaches_the_returning_game,
+        ),
+        (
+            "rounds_ended_alone_do_not_make_the_hosts_stale",
+            rounds_ended_alone_do_not_make_the_hosts_stale,
+        ),
+        (
+            "choosing_at_the_return_shares_the_round_again",
+            choosing_at_the_return_shares_the_round_again,
+        ),
+        (
+            "a_lost_partner_is_waited_for_until_told_it_left",
+            a_lost_partner_is_waited_for_until_told_it_left,
+        ),
+        (
+            "a_separated_game_ignores_the_former_partners_rounds",
+            a_separated_game_ignores_the_former_partners_rounds,
+        ),
+        (
+            "a_long_freeze_becomes_the_shared_pause_for_both",
+            a_long_freeze_becomes_the_shared_pause_for_both,
+        ),
+        (
+            "the_shared_pause_after_a_long_cut_ends_without_a_second_freeze",
+            the_shared_pause_after_a_long_cut_ends_without_a_second_freeze,
+        ),
+        (
+            "both_resuming_at_once_resume_both_without_a_second_freeze",
+            both_resuming_at_once_resume_both_without_a_second_freeze,
+        ),
+        (
+            "adopting_needs_an_active_run_and_no_pause_of_ones_own",
+            adopting_needs_an_active_run_and_no_pause_of_ones_own,
+        ),
+        (
+            "client_goes_down_and_flies_back_in",
+            client_goes_down_and_flies_back_in,
+        ),
+        (
+            "a_joining_ship_back_on_its_own_clock_comes_back_from_its_next_down_too",
+            a_joining_ship_back_on_its_own_clock_comes_back_from_its_next_down_too,
+        ),
+        (
+            "a_new_down_starts_from_nothing_the_last_one_left",
+            a_new_down_starts_from_nothing_the_last_one_left,
+        ),
+        (
+            "everyone_down_is_a_normal_game_over_on_both",
+            everyone_down_is_a_normal_game_over_on_both,
+        ),
+        (
+            "a_downed_player_chooses_in_the_partners_round",
+            a_downed_player_chooses_in_the_partners_round,
+        ),
+        (
+            "a_game_over_on_a_downed_players_screen_lets_its_chain_through",
+            a_game_over_on_a_downed_players_screen_lets_its_chain_through,
+        ),
+        (
+            "every_exit_of_the_round_keeps_a_downed_players_chain",
+            every_exit_of_the_round_keeps_a_downed_players_chain,
+        ),
+        (
+            "a_downed_players_released_card_chains_without_a_round",
+            a_downed_players_released_card_chains_without_a_round,
+        ),
+        (
+            "the_held_card_is_frozen_where_the_game_cannot_tell",
+            the_held_card_is_frozen_where_the_game_cannot_tell,
+        ),
+        (
+            "the_partner_ready_cue_sounds_once_and_not_for_an_instant_done",
+            the_partner_ready_cue_sounds_once_and_not_for_an_instant_done,
+        ),
+        (
+            "the_pause_paths_ready_sound_is_held_off_after_it_played",
+            the_pause_paths_ready_sound_is_held_off_after_it_played,
+        ),
+        (
+            "last_partner_gone_while_down_respawns_on_its_own_timer",
+            last_partner_gone_while_down_respawns_on_its_own_timer,
+        ),
+        (
+            "a_host_death_during_a_link_wait_is_a_down_told_at_the_return",
+            a_host_death_during_a_link_wait_is_a_down_told_at_the_return,
+        ),
+        (
+            "down_in_a_wait_then_the_partner_down_after_it_is_the_game_over",
+            down_in_a_wait_then_the_partner_down_after_it_is_the_game_over,
+        ),
+        (
+            "both_down_across_a_wait_is_the_game_over_told_at_the_return",
+            both_down_across_a_wait_is_the_game_over_told_at_the_return,
+        ),
+        (
+            "a_game_over_ends_the_hidden_state_before_the_forced_death",
+            a_game_over_ends_the_hidden_state_before_the_forced_death,
+        ),
+        (
+            "the_respawn_ends_the_hidden_state",
+            the_respawn_ends_the_hidden_state,
+        ),
+        (
+            "a_wait_that_becomes_final_holds_nothing_in_the_rules",
+            a_wait_that_becomes_final_holds_nothing_in_the_rules,
+        ),
+        (
+            "a_partner_back_without_the_run_holds_no_pause_or_round",
+            a_partner_back_without_the_run_holds_no_pause_or_round,
+        ),
+        (
+            "a_death_after_a_real_departure_is_the_games_own",
+            a_death_after_a_real_departure_is_the_games_own,
+        ),
+        (
+            "the_rules_never_unpause_a_game_the_session_holds",
+            the_rules_never_unpause_a_game_the_session_holds,
+        ),
+        (
+            "the_round_announced_at_the_return_waits_for_the_hold",
+            the_round_announced_at_the_return_waits_for_the_hold,
+        ),
+        (
+            "told_game_over_behind_an_adopted_pause_reaches_the_death",
+            told_game_over_behind_an_adopted_pause_reaches_the_death,
+        ),
+        (
+            "a_game_over_releases_pause_and_held_card",
+            a_game_over_releases_pause_and_held_card,
+        ),
+        (
+            "a_down_unconfirmed_across_a_link_wait_revives_once_on_the_time_left",
+            a_down_unconfirmed_across_a_link_wait_revives_once_on_the_time_left,
+        ),
+        (
+            "the_hosts_respawn_time_counts_for_the_clients_own_timer_too",
+            the_hosts_respawn_time_counts_for_the_clients_own_timer_too,
+        ),
+        (
+            "a_solo_game_dies_as_the_game_does",
+            a_solo_game_dies_as_the_game_does,
+        ),
+        ("xp_flows_from_host_to_client", xp_flows_from_host_to_client),
+        (
+            "the_hosts_score_is_the_clients_and_its_own_updates_are_skipped",
+            the_hosts_score_is_the_clients_and_its_own_updates_are_skipped,
+        ),
+        (
+            "a_new_run_resets_and_a_missing_stamp_does_not",
+            a_new_run_resets_and_a_missing_stamp_does_not,
+        ),
+        (
+            "a_joining_ship_comes_back_on_its_own_clock",
+            a_joining_ship_comes_back_on_its_own_clock,
+        ),
+        (
+            "a_game_over_in_the_link_delay_after_the_clients_own_clock_ends_its_run",
+            a_game_over_in_the_link_delay_after_the_clients_own_clock_ends_its_run,
+        ),
+        ("the_host_flies_back_in", the_host_flies_back_in),
+        (
+            "the_resume_count_leaves_both_games_in_the_same_frame_at_a_link_delay",
+            the_resume_count_leaves_both_games_in_the_same_frame_at_a_link_delay,
+        ),
+        (
+            "esc_in_the_resume_count_holds_on",
+            esc_in_the_resume_count_holds_on,
+        ),
+        (
+            "a_link_lost_in_the_resume_count_lets_it_run_out_under_the_wait",
+            a_link_lost_in_the_resume_count_lets_it_run_out_under_the_wait,
+        ),
+        (
+            "a_down_in_the_resume_count_keeps_it_and_a_game_over_ends_it",
+            a_down_in_the_resume_count_keeps_it_and_a_game_over_ends_it,
+        ),
+        (
+            "the_upgrade_rounds_end_counts_on_both_cards",
+            the_upgrade_rounds_end_counts_on_both_cards,
+        ),
+        (
+            "the_respawn_alert_counts_the_last_seconds_on_the_downed_game_only",
+            the_respawn_alert_counts_the_last_seconds_on_the_downed_game_only,
+        ),
+        (
+            "the_rounds_end_counts_only_after_a_wait_of_8_s",
+            the_rounds_end_counts_only_after_a_wait_of_8_s,
+        ),
+        (
+            "the_joining_game_takes_the_hosts_word_on_the_count",
+            the_joining_game_takes_the_hosts_word_on_the_count,
+        ),
+        (
+            "the_picks_follow_ups_wait_on_every_card_until_the_game_leaves",
+            the_picks_follow_ups_wait_on_every_card_until_the_game_leaves,
+        ),
+        (
+            "a_reopened_screen_starts_the_wait_again",
+            a_reopened_screen_starts_the_wait_again,
+        ),
+        (
+            "the_upgrade_key_on_the_waiting_card_reopens_inside_the_round",
+            the_upgrade_key_on_the_waiting_card_reopens_inside_the_round,
+        ),
+        (
+            "a_round_opened_from_the_card_in_the_count_gives_the_held_player_its_screen",
+            a_round_opened_from_the_card_in_the_count_gives_the_held_player_its_screen,
+        ),
+        ("a_short_pause_still_counts", a_short_pause_still_counts),
+        (
+            "ataraxia_waits_on_the_pause_screen_and_space_opens_its_own",
+            ataraxia_waits_on_the_pause_screen_and_space_opens_its_own,
+        ),
+        (
+            "an_ataraxia_space_before_the_clients_done_comes_back_still_holds_the_round",
+            an_ataraxia_space_before_the_clients_done_comes_back_still_holds_the_round,
+        ),
+        (
+            "an_ataraxia_space_crossing_the_rounds_end_keeps_the_open_screen",
+            an_ataraxia_space_crossing_the_rounds_end_keeps_the_open_screen,
+        ),
+        (
+            "ataraxia_waits_however_long_and_works_down_and_as_host",
+            ataraxia_waits_however_long_and_works_down_and_as_host,
+        ),
+        (
+            "a_pickup_heard_on_the_hosts_card_waits_so_the_rounds_release_resumes_play",
+            a_pickup_heard_on_the_hosts_card_waits_so_the_rounds_release_resumes_play,
+        ),
+        (
+            "the_pause_key_on_the_hosts_card_gives_the_pause_screen_while_a_pickup_waits",
+            the_pause_key_on_the_hosts_card_gives_the_pause_screen_while_a_pickup_waits,
+        ),
+        (
+            "a_level_granting_pick_chains_inside_the_round",
+            a_level_granting_pick_chains_inside_the_round,
+        ),
+        (
+            "after_esc_with_a_level_nothing_chains_from_the_card",
+            after_esc_with_a_level_nothing_chains_from_the_card,
+        ),
+        (
+            "pair_tests_reach_the_screen_hooks_through_the_game_model",
+            pair_tests_reach_the_screen_hooks_through_the_game_model,
+        ),
+        (
+            "the_role_is_latched_while_linked_and_kept_through_a_dropped_link",
+            the_role_is_latched_while_linked_and_kept_through_a_dropped_link,
+        ),
+    ];
+
     /// A host and a client wired back to back.
     struct Pair {
         host: Rules,
@@ -2296,6 +2802,9 @@ mod tests {
         t: Instant,
         /// Messages were dropped on purpose (a cut): adopting may be right.
         lossy: bool,
+        order: Order,
+        /// The host's game and the joining game ([`UpgradeGame`]).
+        games: [UpgradeGame; 2],
     }
 
     /// On a lane that loses nothing, nothing is ever adopted from state.
@@ -2324,7 +2833,78 @@ mod tests {
                 client,
                 t,
                 lossy: false,
+                order: ORDER.with(Cell::get),
+                // A level each, so a round's screen has a pick on both.
+                games: [UpgradeGame::with_levels(1); 2],
             }
+        }
+
+        fn rules(&mut self, who: PeerId) -> &mut Rules {
+            if who == HOST {
+                &mut self.host
+            } else {
+                &mut self.client
+            }
+        }
+
+        fn game(&mut self, who: PeerId) -> &mut UpgradeGame {
+            &mut self.games[usize::from(who != HOST)]
+        }
+
+        /// What `who`'s game shows this frame ([`UpgradeGame::shown`]).
+        fn seen(&mut self, who: PeerId, o: Observed) -> Observed {
+            self.game(who).shown(o)
+        }
+
+        /// One frame of one game (no messages delivered).
+        fn frame_one(&mut self, who: PeerId, o: Observed) -> Vec<Action> {
+            let o = self.seen(who, o);
+            let t = self.t;
+            self.rules(who).frame(&o, t)
+        }
+
+        /// `who`'s game has `n` levels to take.
+        fn levels(&mut self, who: PeerId, n: u32) {
+            self.game(who).levels = n;
+        }
+
+        /// `who`'s game opens an upgrade screen. True when it fades in.
+        fn open(&mut self, who: PeerId) -> bool {
+            assert!(
+                self.game(who).opens(),
+                "gotoUpgrade refuses: no level to take"
+            );
+            self.rules(who).upgrade_opened()
+        }
+
+        /// The rules' hooks on `who`'s game leaving as `leave` says.
+        fn answer(&mut self, who: PeerId, leave: Leave) -> Left {
+            let t = self.t;
+            answer(leave, self.rules(who), t)
+        }
+
+        /// The player picks on its screen ([`UpgradeGame::pick`]).
+        fn pick(&mut self, who: PeerId) -> Left {
+            let leave = self.game(who).pick();
+            self.answer(who, leave)
+        }
+
+        /// The player picks a level-granting upgrade.
+        fn pick_granting(&mut self, who: PeerId, granted: u32) -> Left {
+            let leave = self.game(who).pick_granting(granted);
+            self.answer(who, leave)
+        }
+
+        /// The player backs out with Esc ([`UpgradeGame::decline`]).
+        fn decline(&mut self, who: PeerId) -> Left {
+            let leave = self.game(who).decline();
+            self.answer(who, leave)
+        }
+
+        /// The game's answer to the rules' `ReleaseUpgrade`.
+        fn release(&mut self, who: PeerId) -> Left {
+            let leave = self.game(who).release();
+            self.answer(who, leave)
         }
 
         /// Deliver every message until both are quiet.
@@ -2349,10 +2929,25 @@ mod tests {
             unreachable!("messages never settled");
         }
 
-        /// One frame on both sides, messages delivered.
+        /// One frame on both sides, messages delivered (when: [`Order`]).
         fn frame(&mut self, h: Observed, c: Observed) -> (Vec<Action>, Vec<Action>) {
-            let a = self.host.frame(&h, self.t);
-            let b = self.client.frame(&c, self.t);
+            let (h, c) = (self.seen(HOST, h), self.seen(CLIENT, c));
+            let (a, b) = match self.order {
+                Order::Late => {
+                    let a = self.host.frame(&h, self.t);
+                    (a, self.client.frame(&c, self.t))
+                }
+                Order::HostWordFirst => {
+                    let a = self.host.frame(&h, self.t);
+                    self.deliver();
+                    (a, self.client.frame(&c, self.t))
+                }
+                Order::ClientWordFirst => {
+                    let b = self.client.frame(&c, self.t);
+                    self.deliver();
+                    (self.host.frame(&h, self.t), b)
+                }
+            };
             self.deliver();
             (a, b)
         }
@@ -2390,6 +2985,27 @@ mod tests {
         }
     }
 
+    /// The role is latched while linked and kept through a link that is down.
+    #[test]
+    fn the_role_is_latched_while_linked_and_kept_through_a_dropped_link() {
+        let dropped = |c: RunCtx| RunCtx {
+            linked: false,
+            is_host: false,
+            me: HOST,
+            ..c
+        };
+        let mut h = Rules::new(cfg());
+        h.sync_run(&ctx(true));
+        assert!(h.is_host());
+        h.sync_run(&dropped(ctx(true)));
+        assert!(h.is_host(), "the host, its link down: still the host");
+        let mut j = Rules::new(cfg());
+        j.sync_run(&ctx(false));
+        assert!(!j.is_host());
+        j.sync_run(&dropped(ctx(false)));
+        assert!(!j.is_host(), "the joining game, its link down: still not");
+    }
+
     #[test]
     fn solo_runs_do_nothing() {
         let t = Instant::now();
@@ -2420,15 +3036,24 @@ mod tests {
         );
     }
 
+    /// The host pauses for two frames: the joining game follows once.
+    fn client_follows_the_hosts_pause(p: &mut Pair) {
+        let (_, a) = p.frame(paused(), running());
+        assert_eq!(p.host.facts(p.t, true).pause, Some(SharedPause::BothPaused));
+        let (_, b) = p.frame(paused(), running());
+        assert_eq!(
+            [a, b].concat(),
+            vec![Action::PressPause],
+            "the client follows"
+        );
+    }
+
     #[test]
     fn a_pause_holds_both_until_both_resume() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
         // The host's player pauses: everyone is on their pause menu.
-        p.frame(paused(), running());
-        assert_eq!(p.host.facts(p.t, true).pause, Some(SharedPause::BothPaused));
-        let (_, c) = p.frame(paused(), running());
-        assert_eq!(c, vec![Action::PressPause], "the client follows");
+        client_follows_the_hosts_pause(&mut p);
         let (_, c) = p.frame(paused(), paused());
         assert!(c.is_empty(), "its own pause: no event back");
         assert_eq!(
@@ -2474,14 +3099,15 @@ mod tests {
     fn client_pause_goes_through_the_host() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.frame(running(), paused());
+        let (first, _) = p.frame(running(), paused());
         assert_eq!(p.host.pause.paused_by(), Some(CLIENT));
         assert_eq!(
             p.client.facts(p.t, true).pause,
             Some(SharedPause::BothPaused)
         );
-        let (h, _) = p.frame(running(), paused());
-        assert_eq!(h, vec![Action::PressPause]);
+        // The host follows once.
+        let (second, _) = p.frame(running(), paused());
+        assert_eq!([first, second].concat(), vec![Action::PressPause]);
         // The host (who did not pause) resumes first: held.
         assert_eq!(p.host.unpause_request(false, p.t), UnpauseCall::Block);
         p.deliver();
@@ -2550,9 +3176,7 @@ mod tests {
     /// not delivered.
     fn client_resumes_last(p: &mut Pair) -> Vec<Out> {
         p.frame(running(), running());
-        p.frame(paused(), running());
-        let (_, c) = p.frame(paused(), running());
-        assert_eq!(c, vec![Action::PressPause], "the client follows");
+        client_follows_the_hosts_pause(p);
         // Seconds on the pause menus (past the press spacing).
         for _ in 0..PRESS_EVERY * 2 {
             p.frame(paused(), paused());
@@ -2589,7 +3213,7 @@ mod tests {
         let mut p = Pair::new(cfg());
         let in_flight = client_resumes_last(&mut p);
         for _ in 0..5 {
-            let c = p.client.frame(&paused(), p.t);
+            let c = p.frame_one(CLIENT, paused());
             assert!(c.is_empty(), "nothing before the relay: {c:?}");
         }
         // The relay: both count, then both are resumed.
@@ -2597,7 +3221,7 @@ mod tests {
         p.deliver();
         assert!(!p.client.close_sent);
         assert!(!p.client.pause.is_paused() && !p.host.pause.is_paused());
-        let c = p.client.frame(&paused(), p.t);
+        let c = p.frame_one(CLIENT, paused());
         assert!(c.is_empty(), "{c:?}");
         let (h, c) = p.count_out(paused(), paused());
         assert_eq!(h, vec![Action::PressUnpause]);
@@ -2608,10 +3232,10 @@ mod tests {
     fn the_hosts_player_pausing_again_while_the_clients_resume_is_in_flight_pauses_the_client() {
         let mut p = Pair::new(cfg());
         let in_flight = client_resumes_last(&mut p);
-        assert!(p.client.frame(&paused(), p.t).is_empty());
+        assert!(p.frame_one(CLIENT, paused()).is_empty());
         // The host takes the client's Resume, then Esc in the count: both reach it in order.
         to_host(&mut p, in_flight);
-        let h = p.host.frame(&paused(), p.t);
+        let h = p.frame_one(HOST, paused());
         assert!(h.is_empty() && p.host.counting(), "{h:?}");
         p.host.count_hold_on(p.t);
         assert!(p.host.pause.holds(HOST) && !p.host.counting());
@@ -2619,7 +3243,7 @@ mod tests {
         // A new round with everyone in it, the client's count stopped.
         assert!(p.client.pause.holds(HOST) && p.client.pause.holds(CLIENT));
         assert!(!p.client.close_sent && !p.client.counting());
-        let c = p.client.frame(&paused(), p.t);
+        let c = p.frame_one(CLIENT, paused());
         assert!(c.is_empty(), "the new round holds the client: {c:?}");
         let (h, c) = p.count_out(paused(), paused());
         assert!(h.is_empty() && c.is_empty(), "held: {h:?} {c:?}");
@@ -2628,7 +3252,7 @@ mod tests {
         let in_flight = client_resumes_last(&mut q);
         q.client.on_message(HOST, &Message::Pause { by: HOST }, q.t);
         assert!(q.client.pause.holds(HOST) && q.client.close_sent);
-        let c = q.client.frame(&paused(), q.t);
+        let c = q.frame_one(CLIENT, paused());
         assert!(c.is_empty(), "held: {c:?}");
         assert!(q.client.pause.is_paused());
         to_host(&mut q, in_flight);
@@ -2640,8 +3264,8 @@ mod tests {
         // The client's own pause again before the relay: a new request, held.
         let mut p = Pair::new(cfg());
         let in_flight = client_resumes_last(&mut p);
-        p.client.frame(&running(), p.t);
-        let c = p.client.frame(&paused(), p.t);
+        p.frame_one(CLIENT, running());
+        let c = p.frame_one(CLIENT, paused());
         assert!(
             !p.client.close_sent && p.client.pause_request.is_some(),
             "{c:?}"
@@ -2667,13 +3291,8 @@ mod tests {
         for _ in 0..PRESS_EVERY * 2 {
             p.frame(running(), running());
         }
-        p.frame(paused(), running());
-        let (_, c) = p.frame(paused(), running());
-        assert_eq!(
-            c,
-            vec![Action::PressPause],
-            "a later round holds the client"
-        );
+        // A later round holds the client.
+        client_follows_the_hosts_pause(&mut p);
 
         // The run's end: a fresh state.
         let mut p = Pair::new(cfg());
@@ -2689,7 +3308,7 @@ mod tests {
         // A pause during an upgrade round: turned down by the host.
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         p.client
             .on_message(CLIENT, &Message::Pause { by: CLIENT }, p.t);
@@ -2700,8 +3319,8 @@ mod tests {
         // screen before it heard of the host's pause.
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.frame(&paused(), p.t);
-        p.client.upgrade_opened();
+        p.frame_one(HOST, paused());
+        p.open(CLIENT);
         p.deliver();
         assert!(p.host.pause.is_paused() && p.host.upgrade.active().is_some());
         assert_eq!(
@@ -2720,11 +3339,11 @@ mod tests {
         assert!(acts.contains(&Action::PressUnpause), "{acts:?}");
         let (h, _) = p.frame(running(), running());
         assert_eq!(h, vec![Action::GotoUpgrade]);
-        p.host.upgrade_opened();
+        p.open(HOST);
         // Both choose; the round is released.
-        assert!(p.client.upgrade_leaving(p.t) || p.client.upgrade.active().is_some());
+        assert!(p.pick(CLIENT) == Left::Held || p.client.upgrade.active().is_some());
         p.deliver();
-        let _ = p.host.upgrade_leaving(p.t);
+        let _ = p.pick(HOST);
         p.deliver();
         assert!(p.host.upgrade.active().is_none());
         // The client, still in the pause round, is shown its pause menu and
@@ -2737,7 +3356,7 @@ mod tests {
                 hs = paused();
             }
             if c.contains(&Action::ReleaseUpgrade) {
-                assert!(!p.client.upgrade_leaving(p.t), "the game leaves its screen");
+                assert_eq!(p.release(CLIENT), Left::Gone, "the game leaves its screen");
             }
             client_acts.extend(c);
         }
@@ -2779,7 +3398,7 @@ mod tests {
         p.host.note_own(true);
         p.frame(paused(), running());
         assert_eq!(p.host.pause.paused_by(), None);
-        assert!(p.client.frame(&running(), p.t).is_empty());
+        assert!(p.frame_one(CLIENT, running()).is_empty());
     }
 
     /// Draft's opening: the partner's round and the gate's ask in one frame give
@@ -2788,25 +3407,19 @@ mod tests {
     fn the_start_gates_own_screen_does_not_fade_in_whatever_the_order() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         let (_, c) = p.frame(running(), running());
         assert_eq!(c, vec![Action::GotoUpgrade]);
         p.client.start_screen_asked();
-        assert!(
-            !p.client.upgrade_opened(),
-            "the client's own opening screen: no fade"
-        );
+        assert!(!p.open(CLIENT), "the client's own opening screen: no fade");
         let mut q = Pair::new(cfg());
         q.frame(running(), running());
-        q.host.upgrade_opened();
+        q.open(HOST);
         q.deliver();
         let (_, c) = q.frame(running(), running());
         assert_eq!(c, vec![Action::GotoUpgrade]);
-        assert!(
-            q.client.upgrade_opened(),
-            "the partner's round alone fades in"
-        );
+        assert!(q.open(CLIENT), "the partner's round alone fades in");
         // An ask whose screen never came does not outlive its frames.
         let mut r = Pair::new(cfg());
         r.frame(running(), running());
@@ -2815,11 +3428,11 @@ mod tests {
             &mut r,
             usize::try_from(START_SCREEN_FRAMES).unwrap_or(20) + 2,
         );
-        r.host.upgrade_opened();
+        r.open(HOST);
         r.deliver();
         let (_, c) = r.frame(running(), running());
         assert_eq!(c, vec![Action::GotoUpgrade]);
-        assert!(r.client.upgrade_opened(), "a later round's screen fades in");
+        assert!(r.open(CLIENT), "a later round's screen fades in");
     }
 
     /// Host opens; the client is forced in; host finishes first and waits.
@@ -2827,18 +3440,18 @@ mod tests {
     fn shared_upgrade_screen_waits_for_both() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         assert_eq!(p.client.upgrade.active(), Some(1));
         let (_, c) = p.frame(running(), running());
         assert_eq!(c, vec![Action::GotoUpgrade]);
-        p.client.upgrade_opened();
+        p.open(CLIENT);
         assert!(
             p.client.take_outs().is_empty(),
             "an expected open is not re-sent"
         );
         // The host chooses first: held.
-        assert!(p.host.upgrade_leaving(p.t));
+        assert_eq!(p.pick(HOST), Left::Held);
         p.deliver();
         assert_eq!(
             p.host.facts(p.t, false).upgrade,
@@ -2852,7 +3465,7 @@ mod tests {
         assert!(h.is_empty(), "still held");
         p.later(UPGRADE_COUNT_AFTER);
         // The client chooses last: both count on their cards, then leave.
-        assert!(p.client.upgrade_leaving(p.t), "held for the count");
+        assert_eq!(p.pick(CLIENT), Left::Held, "held for the count");
         p.deliver();
         assert_eq!(p.host.upgrade.last_released(), Some(1));
         assert!(p.host.counting() && p.client.counting());
@@ -2861,11 +3474,12 @@ mod tests {
         let (h, c) = p.count_out(running(), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
         assert_eq!(c, vec![Action::ReleaseUpgrade]);
-        assert!(
-            !p.host.upgrade_leaving(p.t),
+        assert_eq!(
+            p.release(HOST),
+            Left::Gone,
             "the host's release goes through"
         );
-        assert!(!p.client.upgrade_leaving(p.t));
+        assert_eq!(p.release(CLIENT), Left::Gone);
         assert_eq!(p.host.facts(p.t, false).upgrade, None);
         let (h, c) = p.frame(running(), running());
         assert!(h.is_empty() && c.is_empty());
@@ -2876,9 +3490,10 @@ mod tests {
     fn client_open_and_fast_choice_merge_on_the_host() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.client.upgrade_opened();
-        assert!(
-            p.client.upgrade_leaving(p.t),
+        p.open(CLIENT);
+        assert_eq!(
+            p.pick(CLIENT),
+            Left::Held,
             "held before the host numbered it"
         );
         assert_eq!(
@@ -2891,8 +3506,8 @@ mod tests {
         let (h, c) = p.frame(running(), running());
         assert_eq!(h, vec![Action::GotoUpgrade]);
         assert!(c.is_empty(), "still held");
-        p.host.upgrade_opened();
-        assert!(p.host.upgrade_leaving(p.t), "the last choice: the count");
+        p.open(HOST);
+        assert_eq!(p.pick(HOST), Left::Held, "the last choice: the count");
         p.deliver();
         let (h, c) = p.count_out(running(), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
@@ -2902,13 +3517,11 @@ mod tests {
     #[test]
     fn nothing_to_choose_holds_on_the_pause_screen() {
         let mut p = Pair::new(cfg());
+        p.levels(CLIENT, 0);
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
-        let none = Observed {
-            levelup: Some(0.0),
-            ..running()
-        };
+        let none = running();
         let (_, c) = p.frame(running(), none);
         assert!(c.is_empty(), "reported done this frame");
         assert!(!p.host.upgrade.is_waiting_on(CLIENT));
@@ -2942,8 +3555,8 @@ mod tests {
             p.host.upgrade.is_waiting_on(HOST),
             "nobody marks the host done"
         );
-        p.host.upgrade_opened();
-        assert!(p.host.upgrade_leaving(p.t), "the last pick: the count");
+        p.open(HOST);
+        assert_eq!(p.pick(HOST), Left::Held, "the last pick: the count");
         assert_eq!(p.host.upgrade.active(), None);
     }
 
@@ -2951,9 +3564,9 @@ mod tests {
     #[test]
     fn the_held_card_waits_however_long() {
         let mut p = Pair::new(cfg());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
-        assert!(p.host.upgrade_leaving(p.t));
+        assert_eq!(p.pick(HOST), Left::Held);
         p.later(Duration::from_secs(61));
         assert_eq!(
             p.host.facts(p.t, false).upgrade,
@@ -2970,7 +3583,7 @@ mod tests {
     fn nobody_marks_the_partner_done() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         let r = p.host.upgrade.active().unwrap();
         let msg = Message::UpgradeDone {
@@ -2990,11 +3603,11 @@ mod tests {
         // The partner idles on its upgrade screen.
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         let (_, c) = p.frame(running(), running());
         assert_eq!(c, vec![Action::GotoUpgrade]);
-        p.client.upgrade_opened();
+        p.open(CLIENT);
         // Still choosing: the key is not polled.
         assert!(!p.client.held_on_card());
         p.client.pause_key_on_card();
@@ -3003,7 +3616,7 @@ mod tests {
         let (_, c) = p.frame(running(), running());
         assert!(c.is_empty(), "{c:?}");
         assert_eq!(p.client.screen, Screen::Choosing);
-        assert!(p.client.upgrade_leaving(p.t), "held for the host");
+        assert_eq!(p.pick(CLIENT), Left::Held, "held for the host");
         p.later(Duration::from_secs(600));
         p.frame(running(), running());
         assert_eq!(p.client.pause_request(true), PauseCall::Skip, "focus loss");
@@ -3015,7 +3628,7 @@ mod tests {
         let (h, c) = p.frame(running(), running());
         assert!(h.is_empty(), "{h:?}");
         assert_eq!(c, vec![Action::ReleaseUpgrade]);
-        assert!(!p.client.upgrade_leaving(p.t), "the card goes");
+        assert_eq!(p.release(CLIENT), Left::Gone, "the card goes");
         let (h, c) = p.frame(running(), running());
         assert!(h.is_empty(), "{h:?}");
         assert_eq!(c, vec![Action::PressPause]);
@@ -3034,7 +3647,7 @@ mod tests {
         p.later(Duration::from_secs(600));
         assert_eq!(p.client.unpause_request(false, p.t), UnpauseCall::Block);
         // The host chooses last: both count, then both go.
-        assert!(p.host.upgrade_leaving(p.t));
+        assert_eq!(p.pick(HOST), Left::Held);
         p.deliver();
         let (h, c) = p.frame(running(), paused());
         assert!(h.is_empty() && c.is_empty(), "counting: {h:?} {c:?}");
@@ -3048,23 +3661,23 @@ mod tests {
     fn esc_in_the_count_on_the_card_takes_both_to_the_pause_screen() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         p.frame(running(), running());
-        p.client.upgrade_opened();
-        assert!(p.client.upgrade_leaving(p.t));
+        p.open(CLIENT);
+        assert_eq!(p.pick(CLIENT), Left::Held);
         p.deliver();
         p.later(UPGRADE_COUNT_AFTER);
         // The host chooses last and holds on in the count before the client's card goes.
-        assert!(p.host.upgrade_leaving(p.t), "held for the count");
+        assert_eq!(p.pick(HOST), Left::Held, "held for the count");
         p.deliver();
         assert!(p.host.counting_on_card() && p.client.counting());
         p.host.count_hold_on(p.t);
         assert!(!p.host.counting() && p.host.pause.holds(HOST));
-        assert_eq!(p.host.frame(&running(), p.t), vec![Action::ReleaseUpgrade]);
-        assert!(!p.host.upgrade_leaving(p.t));
-        assert_eq!(p.host.frame(&running(), p.t), vec![Action::PressPause]);
-        p.host.frame(&paused(), p.t);
+        assert_eq!(p.frame_one(HOST, running()), vec![Action::ReleaseUpgrade]);
+        assert_eq!(p.release(HOST), Left::Gone);
+        assert_eq!(p.frame_one(HOST, running()), vec![Action::PressPause]);
+        p.frame_one(HOST, paused());
         p.deliver();
         assert!(
             !p.client.counting(),
@@ -3072,7 +3685,7 @@ mod tests {
         );
         let (_, c) = p.frame(paused(), running());
         assert_eq!(c, vec![Action::ReleaseUpgrade]);
-        assert!(!p.client.upgrade_leaving(p.t));
+        assert_eq!(p.release(CLIENT), Left::Gone);
         let (_, c) = p.frame(paused(), running());
         assert_eq!(c, vec![Action::PressPause]);
         p.frame(paused(), paused());
@@ -3088,7 +3701,7 @@ mod tests {
     fn pause_is_turned_down_during_a_round() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         // The client's player had pressed pause just before the open arrived.
         p.frame(running(), paused());
@@ -3109,9 +3722,9 @@ mod tests {
         p.frame(running(), running());
         p.frame(running(), paused()); // the client pauses
         assert!(p.host.pause.is_paused());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
-        assert!(p.host.upgrade_leaving(p.t), "held for the client");
+        assert_eq!(p.pick(HOST), Left::Held, "held for the client");
         p.host.peer_left(CLIENT, true, p.t);
         assert!(
             !p.host.pause.holds(CLIENT),
@@ -3125,14 +3738,16 @@ mod tests {
         assert!(!p.host.pause.is_paused());
         let (h, _) = p.frame(paused(), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
-        assert!(!p.host.upgrade_leaving(p.t), "the host's release");
+        assert_eq!(p.release(HOST), Left::Gone, "the host's release");
         // Alone, a new open is not held.
-        p.host.upgrade_opened();
-        assert!(!p.host.upgrade_leaving(p.t));
+        p.levels(HOST, 1);
+        p.open(HOST);
+        assert_eq!(p.pick(HOST), Left::Gone);
         // Back: shared again.
         p.host.peer_joined(CLIENT, p.t);
-        p.host.upgrade_opened();
-        assert!(p.host.upgrade_leaving(p.t));
+        p.levels(HOST, 1);
+        p.open(HOST);
+        assert_eq!(p.pick(HOST), Left::Held);
     }
 
     /// Both players resume inside a cut: neither game stays paused.
@@ -3231,13 +3846,13 @@ mod tests {
     fn an_upgrade_round_across_a_cut_holds_nobody() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         let (_, c) = p.frame(running(), running());
         assert_eq!(c, vec![Action::GotoUpgrade]);
-        p.client.upgrade_opened();
+        p.open(CLIENT);
         // The client chooses inside the cut: held, its done lost.
-        assert!(p.client.upgrade_leaving(p.t));
+        assert_eq!(p.pick(CLIENT), Left::Held);
         p.timed_out();
         let (_, c) = p.frame(running(), running());
         assert_eq!(
@@ -3245,10 +3860,10 @@ mod tests {
             vec![Action::ReleaseUpgrade],
             "alone: nothing to wait for"
         );
-        assert!(!p.client.upgrade_leaving(p.t));
+        assert_eq!(p.release(CLIENT), Left::Gone);
         p.back();
         // The host was still choosing: it leaves its screen unheld.
-        assert!(!p.host.upgrade_leaving(p.t));
+        assert_eq!(p.pick(HOST), Left::Gone);
         let (h, c) = p.frame(running(), running());
         assert!(h.is_empty() && c.is_empty());
         assert!(p.host.upgrade.active().is_none() && p.client.upgrade.active().is_none());
@@ -3259,17 +3874,18 @@ mod tests {
     fn the_hosts_round_reaches_the_returning_game() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         p.frame(running(), running());
-        p.client.upgrade_opened();
-        assert!(p.client.upgrade_leaving(p.t), "held for the host");
+        p.open(CLIENT);
+        assert_eq!(p.pick(CLIENT), Left::Held, "held for the host");
         p.timed_out();
         // Alone, the host ends round 1 and opens another (the client's game
         // has run no frame since: it still sits held).
-        assert!(!p.host.upgrade_leaving(p.t));
-        assert!(p.host.frame(&running(), p.t).is_empty());
-        p.host.upgrade_opened();
+        assert_eq!(p.pick(HOST), Left::Gone);
+        assert!(p.frame_one(HOST, running()).is_empty());
+        p.levels(HOST, 1);
+        p.open(HOST);
         p.back();
         assert_eq!(
             p.client.upgrade.active(),
@@ -3284,7 +3900,7 @@ mod tests {
             "the held client answered"
         );
         p.later(UPGRADE_COUNT_AFTER);
-        assert!(p.host.upgrade_leaving(p.t), "held for the count only");
+        assert_eq!(p.pick(HOST), Left::Held, "held for the count only");
         p.deliver();
         let (h, c) = p.frame(running(), running());
         assert!(h.is_empty() && c.is_empty(), "counting: {h:?} {c:?}");
@@ -3302,11 +3918,12 @@ mod tests {
         p.timed_out();
         // Alone, the client takes two levels (rounds 1 and 2), the host one.
         for _ in 0..2 {
-            p.client.upgrade_opened();
-            assert!(!p.client.upgrade_leaving(p.t));
+            p.levels(CLIENT, 1);
+            p.open(CLIENT);
+            assert_eq!(p.pick(CLIENT), Left::Gone);
             p.frame(running(), running());
         }
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.back();
         assert_eq!(p.host.upgrade.active(), Some(1));
         assert_eq!(
@@ -3314,6 +3931,8 @@ mod tests {
             Some(1),
             "the host's round 1 is not stale here"
         );
+        // The host's level reaches the joining game through the XP mirror.
+        p.levels(CLIENT, 1);
         let (_, c) = p.frame(running(), running());
         assert_eq!(c, vec![Action::GotoUpgrade], "the client chooses for it");
     }
@@ -3325,7 +3944,7 @@ mod tests {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
         p.timed_out();
-        p.client.upgrade_opened();
+        p.open(CLIENT);
         p.back();
         assert!(
             p.host.upgrade.active().is_some(),
@@ -3333,13 +3952,13 @@ mod tests {
         );
         let (h, _) = p.frame(running(), running());
         assert_eq!(h, vec![Action::GotoUpgrade], "the host chooses too");
-        p.host.upgrade_opened();
+        p.open(HOST);
         assert!(
-            p.client.upgrade_leaving(p.t),
+            p.pick(CLIENT) == Left::Held,
             "the client waits for the host"
         );
         p.deliver();
-        assert!(p.host.upgrade_leaving(p.t), "the last choice: the count");
+        assert_eq!(p.pick(HOST), Left::Held, "the last choice: the count");
         p.deliver();
         let (h, c) = p.count_out(running(), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
@@ -3433,7 +4052,7 @@ mod tests {
         assert_eq!(p.client.unpause_request(false, p.t), UnpauseCall::Block);
         let in_flight = p.client.take_outs();
         for _ in 0..5 {
-            let c = p.client.frame(&paused(), p.t);
+            let c = p.frame_one(CLIENT, paused());
             assert!(c.is_empty(), "nothing before the relay: {c:?}");
         }
         to_host(&mut p, in_flight);
@@ -3469,11 +4088,11 @@ mod tests {
             }
         }
         assert!(p.client.close_sent && p.client.pause.holders() == one(CLIENT));
-        let c = p.client.frame(&paused(), p.t);
+        let c = p.frame_one(CLIENT, paused());
         assert!(c.is_empty(), "the client waits for the relay: {c:?}");
         // The client's reaches the host: both count, then both resume.
         to_host(&mut p, client_outs);
-        let h = p.host.frame(&paused(), p.t);
+        let h = p.frame_one(HOST, paused());
         assert!(h.is_empty(), "counting: {h:?}");
         p.deliver();
         assert!(p.host.counting() && p.client.counting());
@@ -3541,6 +4160,46 @@ mod tests {
         assert!(p.host.take_events().contains(&SessionEvent::PartnerBack));
     }
 
+    /// A ship back on its own clock comes back from every later down too.
+    #[test]
+    fn a_joining_ship_back_on_its_own_clock_comes_back_from_its_next_down_too() {
+        let mut p = Pair::new(cfg());
+        run_frames(&mut p, 2);
+        for down in 1..=3 {
+            assert_eq!(p.client.death(p.t), Death::Down, "down {down}");
+            p.deliver();
+            let mut frames = 0;
+            while p.client.powers_action() != PowersAct::Revive {
+                assert!(frames < 3000, "down {down}: never back");
+                p.frame(running(), running());
+                frames += 1;
+            }
+            p.client.powers_applied();
+            p.client.player_applied();
+            run_frames(&mut p, 5);
+            assert!(!p.client.is_down(), "down {down}");
+            assert!(!p.host.respawn.is_down(CLIENT), "down {down}");
+            assert!(
+                !p.client.this_down.back_untold,
+                "down {down}: the host's word came"
+            );
+        }
+    }
+
+    /// A new death starts from a fresh [`PerDown`], whatever the last down left.
+    #[test]
+    fn a_new_down_starts_from_nothing_the_last_one_left() {
+        let mut p = Pair::new(cfg());
+        run_frames(&mut p, 2);
+        p.client.this_down = PerDown {
+            solo_respawn: Some(Duration::from_secs(3)),
+            back_untold: true,
+            respawn_told: Some(1),
+        };
+        assert_eq!(p.client.death(p.t), Death::Down);
+        assert_eq!(p.client.this_down, PerDown::default());
+    }
+
     #[test]
     fn everyone_down_is_a_normal_game_over_on_both() {
         let mut p = Pair::new(cfg());
@@ -3574,35 +4233,33 @@ mod tests {
         assert!(p.client.respawn.is_down(HOST));
         assert!(!p.host.lifts_control(), "nothing of its own to open");
         // The client opens a round: the downed host's screen opens too.
-        assert!(!p.client.upgrade_opened(), "the opener's own screen");
+        assert!(!p.open(CLIENT), "the opener's own screen");
         p.deliver();
         let (h, _) = p.frame(running(), running());
         assert_eq!(h, vec![Action::GotoUpgrade]);
         assert!(p.host.lifts_control(), "around the forced opening");
-        assert!(p.host.upgrade_opened(), "opened by the partner's round");
+        assert!(p.open(HOST), "opened by the partner's round");
         assert!(p.host.lifts_control(), "and its chained screens");
         assert!(p.host.upgrade.is_waiting_on(HOST), "waited for like anyone");
         // The client picks first: held for the downed host.
-        assert!(p.client.upgrade_leaving(p.t));
+        assert_eq!(p.pick(CLIENT), Left::Held);
         p.deliver();
         let (_, c) = p.frame(running(), running());
         assert!(c.is_empty(), "still held: {c:?}");
         // The host picks last: both count on their cards, then leave.
-        assert!(p.host.upgrade_leaving(p.t), "held for the count");
+        assert_eq!(p.pick(HOST), Left::Held, "held for the count");
         p.deliver();
         assert!(!p.host.lifts_control(), "on the held card");
         let (h, c) = p.count_out(running(), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
         assert_eq!(c, vec![Action::ReleaseUpgrade]);
-        assert!(!p.host.upgrade_leaving(p.t));
+        assert_eq!(p.release(HOST), Left::Gone);
         assert!(!p.host.lifts_control());
         // Nothing to choose while down: done at once, held on the pause screen.
-        let none = Observed {
-            levelup: Some(0.0),
-            ..running()
-        };
-        assert!(!p.client.upgrade_leaving(p.t));
-        p.client.upgrade_opened();
+        let none = running();
+        assert_eq!(p.release(CLIENT), Left::Gone);
+        p.levels(CLIENT, 1);
+        p.open(CLIENT);
         p.deliver();
         let (h, _) = p.frame(none, running());
         assert!(h.is_empty());
@@ -3612,14 +4269,6 @@ mod tests {
         );
         let (h, _) = p.frame(none, running());
         assert_eq!(h, vec![Action::PressPause], "held on the pause screen");
-    }
-
-    /// Two levels to take.
-    fn two() -> Observed {
-        Observed {
-            levelup: Some(2.0),
-            ..running()
-        }
     }
 
     /// One side down (the host when `host_down`) on the other's round's screen, two levels.
@@ -3635,20 +4284,25 @@ mod tests {
         side(&mut p, host_down).set_control(Some(false));
         p.deliver();
         assert!(
-            !side(&mut p, !host_down).upgrade_opened(),
+            !p.open(if host_down { CLIENT } else { HOST }),
             "the opener's own screen"
         );
         p.deliver();
-        let (h, c) = if host_down {
-            p.frame(two(), running())
-        } else {
-            p.frame(running(), two())
-        };
+        p.levels(if host_down { HOST } else { CLIENT }, 2);
+        let (h, c) = p.frame(running(), running());
         assert_eq!(if host_down { h } else { c }, vec![Action::GotoUpgrade]);
-        let down = side(&mut p, host_down);
-        assert!(down.lifts_control(), "around the forced opening");
-        assert!(down.upgrade_opened(), "opened by the partner's round");
-        assert!(down.lifts_control(), "its chained screens");
+        assert!(
+            side(&mut p, host_down).lifts_control(),
+            "around the forced opening"
+        );
+        assert!(
+            p.open(if host_down { HOST } else { CLIENT }),
+            "opened by the partner's round"
+        );
+        assert!(
+            side(&mut p, host_down).lifts_control(),
+            "its chained screens"
+        );
         p
     }
 
@@ -3657,9 +4311,9 @@ mod tests {
     #[test]
     fn a_game_over_on_a_downed_players_screen_lets_its_chain_through() {
         let mut p = down_on_the_partners_screen(cfg(), true);
-        assert!(p.client.upgrade_leaving(p.t));
+        assert_eq!(p.pick(CLIENT), Left::Held);
         p.deliver();
-        p.frame(two(), running());
+        p.frame(running(), running());
         assert_eq!(p.client.death(p.t), Death::Down);
         p.deliver();
         assert!(p.host.respawn.is_game_over(), "everyone down");
@@ -3670,8 +4324,10 @@ mod tests {
             PowersAct::None,
             "no forced death under the screen (a pick's refreshLoadout gives the hull back)"
         );
-        // The chain ends (the last level, or Esc): nothing holds it.
-        assert!(!p.host.upgrade_leaving(p.t), "not held");
+        // Its pick chains into its second level's screen, which nothing holds.
+        assert!(matches!(p.pick(HOST), Left::Chained(_)), "the chain");
+        assert!(p.host.lifts_control(), "the chain keeps its lift");
+        assert_eq!(p.pick(HOST), Left::Gone, "not held");
         assert!(!p.host.frozen_unseen());
         assert!(!p.host.lifts_control());
         assert_eq!(p.host.powers_action(), PowersAct::ForceDeath, "now it goes");
@@ -3697,8 +4353,9 @@ mod tests {
                 p.host.lifts_control(),
                 "the partner gone (interrupted {interrupted})"
             );
-            assert!(!p.host.upgrade_leaving(p.t), "nothing to wait for");
-            assert!(p.host.frame(&running(), p.t).is_empty());
+            assert!(matches!(p.pick(HOST), Left::Chained(_)), "the chain");
+            assert_eq!(p.pick(HOST), Left::Gone, "nothing to wait for");
+            assert!(p.frame_one(HOST, running()).is_empty());
         }
     }
 
@@ -3706,20 +4363,27 @@ mod tests {
     #[test]
     fn a_downed_players_released_card_chains_without_a_round() {
         let mut p = down_on_the_partners_screen(cfg(), true);
-        assert!(p.host.upgrade_leaving(p.t), "held for the partner");
+        assert!(matches!(p.pick(HOST), Left::Chained(_)), "its chain");
+        assert_eq!(p.pick(HOST), Left::Held, "held for the partner");
         assert!(!p.host.lifts_control(), "not on the card");
         p.deliver();
-        assert!(p.client.upgrade_leaving(p.t), "the last choice: the count");
+        assert_eq!(p.pick(CLIENT), Left::Held, "the last choice: the count");
         p.deliver();
-        let (h, c) = p.count_out(two(), running());
+        // A level comes to it on the card (a level-granting pick's alarm).
+        p.levels(HOST, 1);
+        let (h, c) = p.count_out(running(), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
         assert_eq!(c, vec![Action::ReleaseUpgrade]);
-        assert!(!p.client.upgrade_leaving(p.t));
+        assert_eq!(p.release(CLIENT), Left::Gone);
         assert!(p.host.lifts_control(), "the release's chain");
-        assert!(!p.host.upgrade_opened(), "no round of its own");
+        assert_eq!(
+            p.release(HOST),
+            Left::Chained(false),
+            "the release chains: no round of its own"
+        );
         p.deliver();
         assert!(p.host.upgrade.active().is_none() && p.client.upgrade.active().is_none());
-        assert!(!p.host.upgrade_leaving(p.t), "nothing to wait for");
+        assert_eq!(p.pick(HOST), Left::Gone, "nothing to wait for");
         let (h, c) = p.frame(running(), running());
         assert!(h.is_empty() && c.is_empty(), "{h:?} {c:?}");
     }
@@ -3729,34 +4393,32 @@ mod tests {
     fn the_held_card_is_frozen_where_the_game_cannot_tell() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         p.frame(running(), running());
-        p.client.upgrade_opened();
+        p.open(CLIENT);
         assert!(
             !p.host.frozen_unseen() && !p.client.frozen_unseen(),
             "choosing"
         );
-        assert!(p.host.upgrade_leaving(p.t));
+        assert_eq!(p.pick(HOST), Left::Held);
         assert!(p.host.frozen_unseen(), "held on the card");
         p.deliver();
-        assert!(p.client.upgrade_leaving(p.t), "the last choice: the count");
+        assert_eq!(p.pick(CLIENT), Left::Held, "the last choice: the count");
         assert!(p.client.frozen_unseen(), "held on the card for the count");
         p.deliver();
         let (h, c) = p.count_out(running(), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
         assert_eq!(c, vec![Action::ReleaseUpgrade]);
         assert!(p.host.frozen_unseen(), "until the game has left the card");
-        assert!(!p.host.upgrade_leaving(p.t));
-        assert!(!p.client.upgrade_leaving(p.t));
+        assert_eq!(p.release(HOST), Left::Gone);
+        assert_eq!(p.release(CLIENT), Left::Gone);
         assert!(!p.host.frozen_unseen() && !p.client.frozen_unseen());
-        // Nothing to choose: held on the pause screen, the game's own pause.
-        p.host.upgrade_opened();
+        // Nothing to choose on the joining side: held on the game's own pause.
+        p.levels(HOST, 1);
+        p.open(HOST);
         p.deliver();
-        let none = Observed {
-            levelup: Some(0.0),
-            ..running()
-        };
+        let none = running();
         p.frame(running(), none);
         p.frame(running(), none);
         assert_eq!(
@@ -3779,13 +4441,13 @@ mod tests {
         // Upgrade round: the client picks 3 s in, and the host hears it once.
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         p.frame(running(), running());
-        p.client.upgrade_opened();
+        p.open(CLIENT);
         p.frame(running(), running());
         p.later(Duration::from_secs(3));
-        assert!(p.client.upgrade_leaving(p.t));
+        assert_eq!(p.pick(CLIENT), Left::Held);
         p.deliver();
         let mut n = 0;
         for _ in 0..5 {
@@ -3800,12 +4462,10 @@ mod tests {
         );
         // Nothing to choose on the client: done at once, no cue.
         let mut p = Pair::new(cfg());
+        p.levels(CLIENT, 0);
         p.frame(running(), running());
-        p.host.upgrade_opened();
-        let none = Observed {
-            levelup: Some(0.0),
-            ..running()
-        };
+        p.open(HOST);
+        let none = running();
         let mut n = 0;
         for _ in 0..5 {
             p.frame(running(), none);
@@ -3911,7 +4571,7 @@ mod tests {
         p.client.take_outs();
         p.client.peer_left(HOST, true, p.t);
         for _ in 0..602 {
-            p.client.frame(&running(), p.t);
+            p.frame_one(CLIENT, running());
         }
         assert_eq!(p.client.powers_action(), PowersAct::Revive);
         p.client.powers_applied();
@@ -3922,7 +4582,7 @@ mod tests {
         // The host gone for good: alone, a death is a death.
         p.client.peer_left(HOST, false, p.t);
         for _ in 0..602 {
-            p.client.frame(&running(), p.t);
+            p.frame_one(CLIENT, running());
         }
         p.client.powers_applied();
         p.client.player_applied();
@@ -3954,7 +4614,7 @@ mod tests {
         assert_eq!(p.host.facts(p.t, false).me_down, Some(10));
         // 3 s of play on, then the return (the client was frozen).
         for _ in 0..180 {
-            p.host.frame(&running(), p.t);
+            p.frame_one(HOST, running());
         }
         p.back();
         assert!(p.client.take_events().contains(&SessionEvent::PartnerDown));
@@ -4069,7 +4729,7 @@ mod tests {
         assert_eq!(p.host.death(p.t), Death::Down);
         p.host.peer_left(CLIENT, false, p.t);
         for _ in 0..602 {
-            p.host.frame(&running(), p.t);
+            p.frame_one(HOST, running());
         }
         assert_eq!(p.host.powers_action(), PowersAct::Revive);
         p.host.powers_applied();
@@ -4090,7 +4750,7 @@ mod tests {
         p.host.peer_left(CLIENT, false, p.t);
         assert!(p.host.separated());
         for _ in 0..602 {
-            p.host.frame(&running(), p.t);
+            p.frame_one(HOST, running());
         }
         assert_eq!(p.host.powers_action(), PowersAct::Revive);
         p.host.powers_applied();
@@ -4106,7 +4766,7 @@ mod tests {
         let mut p = Pair::new(cfg());
         run_frames(&mut p, 2);
         host_waits(&mut p);
-        p.host.frame(&paused(), p.t);
+        p.frame_one(HOST, paused());
         p.host.peer_joined(CLIENT, p.t);
         p.drop_outs();
         assert_eq!(
@@ -4122,14 +4782,14 @@ mod tests {
         host_waits(&mut p);
         p.host.peer_joined(CLIENT, p.t);
         p.drop_outs();
-        let _ = p.host.upgrade_opened();
+        let _ = p.open(HOST);
         assert!(
             p.host.upgrade.active().is_some() && p.host.upgrade.is_waiting_on(CLIENT),
             "the round waits for the client"
         );
         p.host.peer_left(CLIENT, false, p.t);
-        assert!(!p.host.upgrade_leaving(p.t), "nobody to hold the card for");
-        p.host.frame(&running(), p.t);
+        assert_eq!(p.pick(HOST), Left::Gone, "nobody to hold the card for");
+        p.frame_one(HOST, running());
         assert!(!p.host.frozen_unseen() && !p.host.upgrade_choosing());
     }
 
@@ -4153,9 +4813,7 @@ mod tests {
         let mut p = Pair::new(cfg());
         run_frames(&mut p, 2);
         // The host pauses: the client is held paused by the rules.
-        p.frame(paused(), running());
-        let (_, c) = p.frame(paused(), running());
-        assert_eq!(c, vec![Action::PressPause]);
+        client_follows_the_hosts_pause(&mut p);
         let (_, c) = p.frame(paused(), paused());
         assert!(c.is_empty());
         // The client resumes while the host stays on the menu: held.
@@ -4170,10 +4828,10 @@ mod tests {
             ..paused()
         };
         for _ in 0..60 {
-            let c = p.client.frame(&held, p.t);
+            let c = p.frame_one(CLIENT, held);
             assert!(!c.contains(&Action::PressUnpause), "{c:?}");
         }
-        let c = p.client.frame(&paused(), p.t);
+        let c = p.frame_one(CLIENT, paused());
         assert_eq!(c, vec![Action::PressUnpause], "once the hold lets go");
     }
 
@@ -4189,20 +4847,20 @@ mod tests {
         };
         p.client.note_own(true);
         for _ in 0..30 {
-            let c = p.client.frame(&held, p.t);
+            let c = p.frame_one(CLIENT, held);
             assert!(c.is_empty(), "in the wait: {c:?}");
-            p.host.frame(&running(), p.t);
+            p.frame_one(HOST, running());
         }
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.back();
         let mut seen = Vec::new();
         for _ in 0..90 {
-            seen.extend(p.client.frame(&held, p.t));
+            seen.extend(p.frame_one(CLIENT, held));
             p.deliver();
         }
         assert!(!seen.contains(&Action::PressUnpause), "{seen:?}");
         // The hold lets go: the rules unpause to open the screen.
-        let c = p.client.frame(&paused(), p.t);
+        let c = p.frame_one(CLIENT, paused());
         assert_eq!(c, vec![Action::PressUnpause]);
         p.lossy = true;
     }
@@ -4217,13 +4875,13 @@ mod tests {
         p.deliver();
         host_waits(&mut p);
         p.client.note_own(true);
-        p.client.frame(&paused(), p.t);
+        p.frame_one(CLIENT, paused());
         assert_eq!(p.host.death(p.t), Death::Die);
         let over = Observed {
             game_over: true,
             ..running()
         };
-        p.host.frame(&over, p.t);
+        p.frame_one(HOST, over);
         p.later(Duration::from_secs(14));
         // The return: the rules first, then the long freeze adopted.
         p.host.peer_joined(CLIENT, p.t);
@@ -4234,14 +4892,14 @@ mod tests {
         let mut acts = Vec::new();
         for _ in 0..120 {
             p.later(Duration::from_millis(17));
-            p.host.frame(&over, p.t);
-            acts.extend(p.client.frame(&paused(), p.t));
+            p.frame_one(HOST, over);
+            acts.extend(p.frame_one(CLIENT, paused()));
             p.deliver();
         }
         assert!(!p.host.pause.holds(HOST), "the host holds nobody");
         assert!(acts.contains(&Action::PressUnpause), "{acts:?}");
         assert_eq!(p.client.unpause_request(false, p.t), UnpauseCall::Allow);
-        p.client.frame(&running(), p.t);
+        p.frame_one(CLIENT, running());
         assert_eq!(p.client.powers_action(), PowersAct::ForceDeath);
         p.lossy = true;
     }
@@ -4269,8 +4927,8 @@ mod tests {
         };
         let mut acts = Vec::new();
         for _ in 0..60 {
-            p.host.frame(&over, p.t);
-            acts.extend(p.client.frame(&paused(), p.t));
+            p.frame_one(HOST, over);
+            acts.extend(p.frame_one(CLIENT, paused()));
             p.deliver();
         }
         assert!(!p.client.pause.is_paused() || !p.client.pause.holds(HOST));
@@ -4278,15 +4936,15 @@ mod tests {
         // A held card is released, whatever the partner still chooses.
         let mut p = Pair::new(cfg());
         run_frames(&mut p, 2);
-        p.client.upgrade_opened();
+        p.open(CLIENT);
         p.deliver();
         p.frame(running(), running());
-        assert!(p.host.upgrade_opened());
-        assert!(p.client.upgrade_leaving(p.t), "held after choosing");
+        assert!(p.open(HOST));
+        assert_eq!(p.pick(CLIENT), Left::Held, "held after choosing");
         p.deliver();
         p.client.respawn.end();
         p.client.on_game_over();
-        let c = p.client.frame(&running(), p.t);
+        let c = p.frame_one(CLIENT, running());
         assert_eq!(c, vec![Action::ReleaseUpgrade]);
         p.lossy = true;
     }
@@ -4300,8 +4958,8 @@ mod tests {
         // The report is lost with the link: both sides wait, apart.
         p.timed_out();
         for _ in 0..300 {
-            p.client.frame(&running(), p.t);
-            p.host.frame(&running(), p.t);
+            p.frame_one(CLIENT, running());
+            p.frame_one(HOST, running());
         }
         p.drop_outs();
         assert!(p.client.is_down());
@@ -4352,7 +5010,7 @@ mod tests {
         p.timed_out();
         let mut back_at = None;
         for f in 1..=2000 {
-            p.client.frame(&running(), p.t);
+            p.frame_one(CLIENT, running());
             if p.client.powers_action() == PowersAct::Revive {
                 back_at.get_or_insert(f);
                 p.client.powers_applied();
@@ -4433,9 +5091,18 @@ mod tests {
             score: Some(sc(0.0)),
             ..running()
         };
-        p.frame(host, client);
-        let (_, c) = p.frame(host, client);
-        assert_eq!(c, vec![Action::SetScore(sc(1_300.0))]);
+        // The host's score is written once it is heard, then reads back.
+        let (_, a) = p.frame(host, client);
+        let client = if a.is_empty() {
+            client
+        } else {
+            Observed {
+                score: Some(sc(1_300.0)),
+                ..client
+            }
+        };
+        let (_, b) = p.frame(host, client);
+        assert_eq!([a, b].concat(), vec![Action::SetScore(sc(1_300.0))]);
         assert!(p.client.skips_own_score() && !p.host.skips_own_score());
         p.client.own_score_skipped();
         assert_eq!(p.client.score_counts(), (1, 1, Some(sc(1_300.0))));
@@ -4479,8 +5146,8 @@ mod tests {
         let mut late = Vec::new();
         let mut n = 0;
         while p.client.powers_action() != PowersAct::Revive {
-            p.host.frame(&running(), p.t);
-            p.client.frame(&running(), p.t);
+            p.frame_one(HOST, running());
+            p.frame_one(CLIENT, running());
             // The host's words are late. The client's reach it.
             late.extend(p.host.take_outs());
             for o in p.client.take_outs() {
@@ -4519,12 +5186,12 @@ mod tests {
         let mut n = 0;
         while p.client.powers_action() != PowersAct::Revive {
             // The client's clock a frame ahead: the host's due is not yet.
-            p.client.frame(&running(), p.t);
+            p.frame_one(CLIENT, running());
             p.client.take_outs();
             if p.client.powers_action() == PowersAct::Revive {
                 break;
             }
-            p.host.frame(&running(), p.t);
+            p.frame_one(HOST, running());
             p.host.take_outs();
             n += 1;
             assert!(n < 3000, "never back");
@@ -4712,7 +5379,7 @@ mod tests {
         let _lost = client_resumes_last(&mut p);
         p.timed_out();
         assert!(!p.client.counting(), "alone: no count");
-        let c = p.client.frame(&paused(), p.t);
+        let c = p.frame_one(CLIENT, paused());
         assert_eq!(c, vec![Action::PressUnpause]);
     }
 
@@ -4741,14 +5408,14 @@ mod tests {
     fn the_upgrade_rounds_end_counts_on_both_cards() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         p.frame(running(), running());
-        p.client.upgrade_opened();
-        assert!(p.host.upgrade_leaving(p.t));
+        p.open(CLIENT);
+        assert_eq!(p.pick(HOST), Left::Held);
         p.deliver();
         p.later(UPGRADE_COUNT_AFTER);
-        assert!(p.client.upgrade_leaving(p.t), "the last choice: held");
+        assert_eq!(p.pick(CLIENT), Left::Held, "the last choice: held");
         p.deliver();
         assert!(p.host.counting_on_card() && p.client.counting_on_card());
         assert!(p.client.frozen_unseen(), "the world stays frozen");
@@ -4762,7 +5429,10 @@ mod tests {
         let (h, c) = p.frame(running(), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
         assert_eq!(c, vec![Action::ReleaseUpgrade]);
-        assert!(!p.host.upgrade_leaving(p.t) && !p.client.upgrade_leaving(p.t));
+        assert_eq!(
+            (p.release(HOST), p.release(CLIENT)),
+            (Left::Gone, Left::Gone)
+        );
         let (h, c) = p.frame(running(), running());
         assert_eq!(h, vec![Action::PressPause]);
         assert_eq!(c, vec![Action::PressPause]);
@@ -4876,7 +5546,7 @@ mod tests {
     fn ataraxia_held_pair(c: RulesSettings) -> Pair {
         let mut p = Pair::new(c);
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         let (_, c) = p.frame(running(), ataraxia(running()));
         assert!(c.is_empty(), "no upgrade screen: {c:?}");
@@ -4894,18 +5564,23 @@ mod tests {
 
     /// The host picks first, the client `wait` later: both on their cards at the last pick.
     fn round_picked_after(wait: Duration) -> Pair {
+        round_after(wait, Pair::pick)
+    }
+
+    /// The same, the client leaving its screen with `leave` (a pick or Esc).
+    fn round_after(wait: Duration, leave: fn(&mut Pair, PeerId) -> Left) -> Pair {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         p.frame(running(), running());
-        p.client.upgrade_opened();
-        assert!(p.host.upgrade_leaving(p.t), "the host's pick: held");
+        p.open(CLIENT);
+        assert_eq!(p.pick(HOST), Left::Held, "the host's pick: held");
         p.deliver();
         p.frame(running(), running());
         p.later(wait);
         p.frame(running(), running());
-        assert!(p.client.upgrade_leaving(p.t), "the last pick: held");
+        assert_eq!(leave(&mut p, CLIENT), Left::Held, "the last choice: held");
         p.deliver();
         p
     }
@@ -4956,15 +5631,15 @@ mod tests {
         // The host's relay says "count" though the client saw a short wait.
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         p.frame(running(), running());
-        p.client.upgrade_opened();
-        assert!(p.host.upgrade_leaving(p.t));
+        p.open(CLIENT);
+        assert_eq!(p.pick(HOST), Left::Held);
         let held = p.host.take_outs();
         p.later(UPGRADE_COUNT_AFTER);
         to_client(&mut p, held);
-        assert!(p.client.upgrade_leaving(p.t));
+        assert_eq!(p.pick(CLIENT), Left::Held);
         p.deliver();
         assert!(p.host.counting() && p.client.counting(), "the host's word");
         // No count, a round trip of 170 ms: the host leaves its card 85 ms
@@ -4972,14 +5647,15 @@ mod tests {
         let mut p = Pair::new(cfg());
         p.host.set_rtt(Duration::from_millis(170));
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         p.frame(running(), running());
-        p.client.upgrade_opened();
-        assert!(p.client.upgrade_leaving(p.t));
+        p.open(CLIENT);
+        assert_eq!(p.pick(CLIENT), Left::Held);
         p.deliver();
-        assert!(
-            p.host.upgrade_leaving(p.t),
+        assert_eq!(
+            p.pick(HOST),
+            Left::Held,
             "the host's last pick: held for its lead"
         );
         p.deliver();
@@ -4989,6 +5665,42 @@ mod tests {
         p.later(Duration::from_millis(85));
         let (h, _) = p.frame(running(), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
+    }
+
+    /// The pick's follow-up timers wait on every card until the game has left
+    /// it, the last pick's card held for the count's lead included.
+    #[test]
+    fn the_picks_follow_ups_wait_on_every_card_until_the_game_leaves() {
+        // The host picks first: held while the partner chooses.
+        let mut p = round_picked_after(Duration::from_secs(2));
+        assert!(p.host.frozen_unseen() && p.client.frozen_unseen());
+        let (h, c) = p.frame(running(), running());
+        assert_eq!(h, vec![Action::ReleaseUpgrade]);
+        assert_eq!(c, vec![Action::ReleaseUpgrade]);
+        assert!(p.host.frozen_unseen(), "leaveUpgrade called, not out yet");
+        assert_eq!(p.release(HOST), Left::Gone);
+        assert!(!p.host.frozen_unseen(), "out of the card: they run");
+        // The host picks last, a round trip of 170 ms: held 85 ms (its lead).
+        let mut p = Pair::new(cfg());
+        p.host.set_rtt(Duration::from_millis(170));
+        p.frame(running(), running());
+        p.open(HOST);
+        p.deliver();
+        p.frame(running(), running());
+        p.open(CLIENT);
+        assert_eq!(p.pick(CLIENT), Left::Held);
+        p.deliver();
+        assert_eq!(p.pick(HOST), Left::Held, "the host's last pick");
+        assert!(p.host.frozen_unseen(), "held for the lead");
+        p.deliver();
+        let (h, _) = p.frame(running(), running());
+        assert!(h.is_empty() && p.host.frozen_unseen(), "the lead: {h:?}");
+        p.later(Duration::from_millis(85));
+        let (h, _) = p.frame(running(), running());
+        assert_eq!(h, vec![Action::ReleaseUpgrade]);
+        assert!(p.host.frozen_unseen(), "until the game has left the card");
+        assert_eq!(p.release(HOST), Left::Gone);
+        assert!(!p.host.frozen_unseen());
     }
 
     /// Reopening the screen (Ataraxia's Space) takes the pick out and restarts its wait.
@@ -5009,17 +5721,18 @@ mod tests {
             assert_eq!(c, vec![Action::PressUnpause]);
             let (_, c) = p.frame(running(), ataraxia(running()));
             assert_eq!(c, vec![Action::GotoUpgrade]);
-            p.client.upgrade_opened();
+            p.open(CLIENT);
             p.later(Duration::from_secs(2));
-            assert!(
-                p.client.upgrade_leaving(p.t),
+            assert_eq!(
+                p.pick(CLIENT),
+                Left::Held,
                 "the client's pick: back on the wait"
             );
             p.deliver();
             p.frame(running(), ataraxia(running()));
             p.later(back);
             p.frame(running(), ataraxia(running()));
-            assert!(p.host.upgrade_leaving(p.t), "the host's last pick");
+            assert_eq!(p.pick(HOST), Left::Held, "the host's last pick");
             p.deliver();
             p
         };
@@ -5034,22 +5747,27 @@ mod tests {
         assert!(p.host.counting() && p.client.counting());
     }
 
-    /// The upgrade key on the waiting card reopens the screen. The round waits for both.
+    /// The upgrade key on the waiting card, with a point kept by Esc, reopens
+    /// the screen. The round waits for both.
     #[test]
     fn the_upgrade_key_on_the_waiting_card_reopens_inside_the_round() {
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        p.host.upgrade_opened();
+        p.open(HOST);
         p.deliver();
         p.frame(running(), running());
-        p.client.upgrade_opened();
-        assert!(p.client.upgrade_leaving(p.t), "its pick: the wait");
+        p.open(CLIENT);
+        assert_eq!(
+            p.decline(CLIENT),
+            Left::Held,
+            "Esc, the client's point kept: the wait"
+        );
         p.deliver();
         p.later(Duration::from_secs(9));
         p.frame(running(), running());
         assert!(p.host.facts(p.t, false).upgrade_counts, "9 s on the wait");
         // A point left: the client's upgrade key on the card.
-        assert!(!p.client.upgrade_opened(), "its own: no fade");
+        assert!(!p.open(CLIENT), "its own: no fade");
         assert!(p.client.upgrade_choosing());
         p.deliver();
         assert!(
@@ -5060,7 +5778,7 @@ mod tests {
             !p.host.facts(p.t, false).upgrade_counts,
             "the client's wait starts over"
         );
-        assert!(p.host.upgrade_leaving(p.t), "held: the client chooses");
+        assert_eq!(p.pick(HOST), Left::Held, "held: the client chooses");
         p.deliver();
         assert!(p.host.upgrade.active().is_some());
         assert_eq!(
@@ -5069,13 +5787,81 @@ mod tests {
         );
         // The client's pick 2 s on ends the round for both (the host waited 2 s).
         p.later(Duration::from_secs(2));
-        assert!(p.client.upgrade_leaving(p.t), "the last pick");
+        assert_eq!(p.pick(CLIENT), Left::Held, "the last pick");
         p.deliver();
         assert!(p.host.upgrade.active().is_none() && p.client.upgrade.active().is_none());
         assert!(!p.host.counting() && !p.client.counting());
         let (h, c) = p.frame(running(), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
         assert_eq!(c, vec![Action::ReleaseUpgrade]);
+    }
+
+    /// A round opened from the partner's card in the count gives a held player
+    /// with a point its own screen. With nothing to choose it is done on its card.
+    #[test]
+    fn a_round_opened_from_the_card_in_the_count_gives_the_held_player_its_screen() {
+        /// The host's key on its card opens a round, and the client's card goes.
+        fn card_goes(leave: fn(&mut Pair, PeerId) -> Left, chaining: bool) -> Pair {
+            let mut p = round_after(UPGRADE_COUNT_AFTER, leave);
+            assert!(p.host.counting() && p.client.counting());
+            p.levels(HOST, 1);
+            p.levels(CLIENT, 1);
+            p.game(CLIENT).chaining = chaining;
+            assert!(!p.open(HOST), "the host's key on its card");
+            p.deliver();
+            let r = p.host.upgrade.active().expect("a new round");
+            assert_eq!(p.client.upgrade.active(), Some(r));
+            let (_, c) = p.frame(running(), running());
+            assert!(
+                p.client.upgrade.is_waiting_on(CLIENT) && p.host.upgrade.is_waiting_on(CLIENT),
+                "not done without a screen"
+            );
+            assert_eq!(c, vec![Action::ReleaseUpgrade], "the card goes");
+            p
+        }
+        /// The client's pick on that screen, then the host's: the round is over.
+        fn picks_end_it(p: &mut Pair) {
+            assert_eq!(p.pick(CLIENT), Left::Held, "its pick: held for the host");
+            p.deliver();
+            assert_eq!(p.pick(HOST), Left::Held, "the host's pick, the last");
+            p.deliver();
+            assert!(p.host.upgrade.active().is_none() && p.client.upgrade.active().is_none());
+        }
+        /// The game left the card: the rules open the client's screen.
+        fn rules_open_it(p: &mut Pair) {
+            let (_, c) = p.frame(running(), running());
+            assert_eq!(c, vec![Action::GotoUpgrade], "its screen for the round");
+            assert!(p.open(CLIENT), "the partner's round: it fades in");
+        }
+        // A level came to the client's card after its pick: the release chains.
+        let mut p = card_goes(Pair::pick, true);
+        assert_eq!(
+            p.release(CLIENT),
+            Left::Chained(true),
+            "the partner's round's screen, chained by the release: it fades in"
+        );
+        let (_, c) = p.frame(running(), running());
+        assert!(c.is_empty(), "no second opening: {c:?}");
+        picks_end_it(&mut p);
+        // A point kept by Esc: the release does not chain.
+        let mut p = card_goes(Pair::decline, true);
+        assert_eq!(p.release(CLIENT), Left::Gone, "the game leaves the card");
+        rules_open_it(&mut p);
+        picks_end_it(&mut p);
+        // Upgrade chaining off: the same.
+        let mut p = card_goes(Pair::pick, false);
+        assert_eq!(p.release(CLIENT), Left::Gone, "the game leaves the card");
+        rules_open_it(&mut p);
+        picks_end_it(&mut p);
+
+        // Nothing to choose (the client's level taken): done on its card, which stays.
+        let mut p = round_picked_after(UPGRADE_COUNT_AFTER);
+        p.levels(HOST, 1);
+        assert!(!p.open(HOST));
+        p.deliver();
+        let (_, c) = p.frame(running(), running());
+        assert!(c.is_empty(), "the card stays: {c:?}");
+        assert!(!p.host.upgrade.is_waiting_on(CLIENT), "done");
     }
 
     /// A shared pause's end counts however short it was.
@@ -5109,17 +5895,17 @@ mod tests {
         assert_eq!(c, vec![Action::PressUnpause]);
         let (_, c) = p.frame(running(), ataraxia(running()));
         assert_eq!(c, vec![Action::GotoUpgrade]);
-        assert!(!p.client.upgrade_opened(), "asked for: no fade");
+        assert!(!p.open(CLIENT), "asked for: no fade");
         assert!(p.client.upgrade_choosing());
         assert!(p.client.take_outs().is_empty(), "no round of its own");
         // The client picks first and waits on its card. The host's pick ends the round.
-        assert!(p.client.upgrade_leaving(p.t));
+        assert_eq!(p.pick(CLIENT), Left::Held);
         p.deliver();
         assert_eq!(
             p.client.facts(p.t, false).upgrade,
             Some(UpgradeWait::PartnerChoosing)
         );
-        assert!(p.host.upgrade_leaving(p.t), "the last choice: the count");
+        assert_eq!(p.pick(HOST), Left::Held, "the last choice: the count");
         p.deliver();
         let (h, c) = p.count_out(running(), ataraxia(running()));
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
@@ -5135,8 +5921,8 @@ mod tests {
         );
         assert!(p.client.upgrade.is_waiting_on(CLIENT));
         p.frame(running(), ataraxia(running()));
-        assert!(!p.client.upgrade_opened());
-        assert!(p.host.upgrade_leaving(p.t), "held for the client");
+        assert!(!p.open(CLIENT));
+        assert_eq!(p.pick(HOST), Left::Held, "held for the client");
         p.deliver();
         assert!(!p.host.counting() && !p.client.counting());
         assert_eq!(
@@ -5150,10 +5936,7 @@ mod tests {
         p.later(Duration::from_secs(30));
         let (h, c) = p.frame(running(), ataraxia(running()));
         assert!(h.is_empty() && c.is_empty(), "both held: {h:?} {c:?}");
-        assert!(
-            p.client.upgrade_leaving(p.t),
-            "the client's pick: the count"
-        );
+        assert_eq!(p.pick(CLIENT), Left::Held, "the client's pick: the count");
         p.deliver();
         assert!(p.host.counting() && p.client.counting());
         let (h, c) = p.count_out(running(), ataraxia(running()));
@@ -5167,10 +5950,7 @@ mod tests {
         p.later(UPGRADE_COUNT_AFTER);
         assert!(p.client.choose_own());
         let space = p.client.take_outs();
-        assert!(
-            p.host.upgrade_leaving(p.t),
-            "the host's last pick: the count"
-        );
+        assert_eq!(p.pick(HOST), Left::Held, "the host's last pick: the count");
         to_host(&mut p, space);
         p.deliver();
         assert!(p.host.counting() && p.host.upgrade.active().is_none());
@@ -5184,9 +5964,62 @@ mod tests {
 
         // Space after the round ended: nothing.
         let mut p = ataraxia_held_pair(cfg());
-        assert!(p.host.upgrade_leaving(p.t));
+        assert_eq!(p.pick(HOST), Left::Held);
         p.deliver();
         assert!(!p.client.choose_own());
+    }
+
+    /// A Space before the host's relay of the client's own automatic done: the
+    /// round still waits for the client on both games.
+    #[test]
+    fn an_ataraxia_space_before_the_clients_done_comes_back_still_holds_the_round() {
+        let mut p = Pair::new(cfg());
+        p.frame(running(), running());
+        p.open(HOST);
+        p.deliver();
+        // The automatic done, the waiting screen and Space, before the host hears.
+        let mut done = Vec::new();
+        assert!(p.frame_one(CLIENT, ataraxia(running())).is_empty());
+        done.extend(p.client.take_outs());
+        assert_eq!(
+            p.frame_one(CLIENT, ataraxia(running())),
+            vec![Action::PressPause],
+            "the waiting screen"
+        );
+        done.extend(p.client.take_outs());
+        p.frame_one(CLIENT, ataraxia(paused()));
+        done.extend(p.client.take_outs());
+        assert!(p.client.choose_own(), "Space on the hold");
+        let space = p.client.take_outs();
+        to_host(&mut p, done);
+        to_host(&mut p, space);
+        p.deliver();
+        assert!(
+            p.host.upgrade.is_waiting_on(CLIENT),
+            "the host waits for the client"
+        );
+        assert!(
+            p.client.upgrade.is_waiting_on(CLIENT),
+            "and so does the client's own game"
+        );
+        // The host picks: the round goes on for the client on both games.
+        assert_eq!(p.pick(HOST), Left::Held, "held for the client");
+        p.deliver();
+        assert!(p.host.upgrade.active().is_some());
+        assert!(p.client.upgrade.active().is_some(), "not released here");
+        // The client's own screen opens, and its pick ends the round for both.
+        let (_, c) = p.frame(running(), ataraxia(paused()));
+        assert_eq!(c, vec![Action::PressUnpause]);
+        let (_, c) = p.frame(running(), ataraxia(running()));
+        assert_eq!(c, vec![Action::GotoUpgrade]);
+        assert!(!p.open(CLIENT), "asked for: no fade");
+        assert_eq!(p.pick(CLIENT), Left::Held, "the client's pick: held");
+        p.deliver();
+        assert!(p.host.upgrade.active().is_none(), "released on the host");
+        assert!(p.client.upgrade.active().is_none(), "and on the client's");
+        let (h, c) = p.frame(running(), ataraxia(running()));
+        assert_eq!(h, vec![Action::ReleaseUpgrade]);
+        assert_eq!(c, vec![Action::ReleaseUpgrade]);
     }
 
     /// The round's end reaches the client with its own screen open: its pick
@@ -5202,12 +6035,9 @@ mod tests {
         assert_eq!(c, vec![Action::PressUnpause]);
         let (_, c) = p.frame(running(), ataraxia(running()));
         assert_eq!(c, vec![Action::GotoUpgrade]);
-        assert!(!p.client.upgrade_opened(), "asked for: no fade");
+        assert!(!p.open(CLIENT), "asked for: no fade");
         // The host picks last before the client's Space reaches it.
-        assert!(
-            p.host.upgrade_leaving(p.t),
-            "the host's last pick: the count"
-        );
+        assert_eq!(p.pick(HOST), Left::Held, "the host's last pick: the count");
         to_host(&mut p, space);
         p.deliver();
         assert!(p.host.counting() && p.host.upgrade.active().is_none());
@@ -5220,8 +6050,9 @@ mod tests {
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
         assert!(c.is_empty(), "the client's screen is not closed: {c:?}");
         // The client's pick: the game's own leave runs, nothing held.
-        assert!(
-            !p.client.upgrade_leaving(p.t),
+        assert_eq!(
+            p.pick(CLIENT),
+            Left::Gone,
             "the client's pick counts, its game resumes"
         );
         p.deliver();
@@ -5250,7 +6081,7 @@ mod tests {
         assert_eq!(p.client.death(p.t), Death::Down);
         p.client.set_control(Some(false));
         p.deliver();
-        assert!(!p.host.upgrade_opened());
+        assert!(!p.open(HOST));
         p.deliver();
         let (_, c) = p.frame(running(), ataraxia(running()));
         assert!(c.is_empty(), "{c:?}");
@@ -5266,12 +6097,12 @@ mod tests {
         let (_, c) = p.frame(running(), ataraxia(running()));
         assert_eq!(c, vec![Action::GotoUpgrade]);
         assert!(p.client.lifts_control(), "around the opening");
-        assert!(!p.client.upgrade_opened());
+        assert!(!p.open(CLIENT));
 
         // The host with Ataraxia, the client's round.
         let mut p = Pair::new(cfg());
         p.frame(running(), running());
-        assert!(!p.client.upgrade_opened());
+        assert!(!p.open(CLIENT));
         p.deliver();
         let (h, _) = p.frame(ataraxia(running()), running());
         assert!(h.is_empty(), "{h:?}");
@@ -5298,17 +6129,211 @@ mod tests {
         assert_eq!(h, vec![Action::PressUnpause]);
         let (h, _) = p.frame(ataraxia(running()), running());
         assert_eq!(h, vec![Action::GotoUpgrade]);
-        assert!(!p.host.upgrade_opened());
-        assert!(
-            p.client.upgrade_leaving(p.t),
-            "the client waits for the host"
-        );
+        assert!(!p.open(HOST));
+        assert_eq!(p.pick(CLIENT), Left::Held, "the client waits for the host");
         p.deliver();
         assert!(!p.client.counting() && !p.host.counting());
-        assert!(p.host.upgrade_leaving(p.t), "its pick: the count");
+        assert_eq!(p.pick(HOST), Left::Held, "its pick: the count");
         p.deliver();
         let (h, c) = p.count_out(ataraxia(running()), running());
         assert_eq!(h, vec![Action::ReleaseUpgrade]);
         assert_eq!(c, vec![Action::ReleaseUpgrade]);
+    }
+
+    /// A level-granting pick chains straight into the next screen, and the
+    /// open round waits for those extra screens.
+    #[test]
+    fn a_level_granting_pick_chains_inside_the_round() {
+        let mut p = Pair::new(cfg());
+        p.frame(running(), running());
+        assert!(!p.open(HOST));
+        p.deliver();
+        let (_, c) = p.frame(running(), running());
+        assert_eq!(c, vec![Action::GotoUpgrade]);
+        assert!(p.open(CLIENT));
+        assert_eq!(
+            p.pick_granting(CLIENT, 2),
+            Left::Chained(false),
+            "Grandeur: the client's next screen at once"
+        );
+        p.deliver();
+        assert!(
+            p.host.upgrade.is_waiting_on(CLIENT),
+            "the round waits for the client"
+        );
+        assert_eq!(
+            p.pick(HOST),
+            Left::Held,
+            "the host's pick: held for the client"
+        );
+        p.deliver();
+        assert!(
+            matches!(p.pick(CLIENT), Left::Chained(_)),
+            "the client's second level"
+        );
+        assert_eq!(
+            p.pick(CLIENT),
+            Left::Held,
+            "the client's last: the round ends"
+        );
+        p.deliver();
+        assert!(p.host.upgrade.active().is_none() && p.client.upgrade.active().is_none());
+        let (h, c) = p.frame(running(), running());
+        assert_eq!(
+            (h, c),
+            (vec![Action::ReleaseUpgrade], vec![Action::ReleaseUpgrade])
+        );
+        assert_eq!(
+            (p.release(HOST), p.release(CLIENT)),
+            (Left::Gone, Left::Gone)
+        );
+    }
+
+    /// The host picks first in its round while the client still chooses. Its
+    /// card holds no level (`rules::orbs::HeldCollects`).
+    fn host_pick_while_the_client_chooses() -> Pair {
+        let mut p = Pair::new(cfg());
+        p.frame(running(), running());
+        assert!(!p.open(HOST));
+        p.deliver();
+        let (_, c) = p.frame(running(), running());
+        assert_eq!(c, vec![Action::GotoUpgrade]);
+        assert!(p.open(CLIENT), "the partner's round: it fades in");
+        assert_eq!(
+            p.pick(HOST),
+            Left::Held,
+            "the host's pick: held for the client"
+        );
+        p.deliver();
+        let (h, c) = p.frame(running(), running());
+        assert!(h.is_empty() && c.is_empty(), "{h:?} {c:?}");
+        assert!(p.host.held_on_card());
+        p
+    }
+
+    /// Frames until `who` acts, at most `n`: its actions then.
+    fn frames_until(p: &mut Pair, who: PeerId, n: usize) -> Vec<Action> {
+        for _ in 0..n {
+            let (h, c) = p.frame(running(), running());
+            let mine = if who == HOST { h } else { c };
+            if !mine.is_empty() {
+                return mine;
+            }
+        }
+        Vec::new()
+    }
+
+    /// A pickup heard on the host's card is credited after the release: play resumes.
+    #[test]
+    fn a_pickup_heard_on_the_hosts_card_waits_so_the_rounds_release_resumes_play() {
+        let mut p = host_pick_while_the_client_chooses();
+        assert_eq!(p.pick(CLIENT), Left::Held, "the client's pick, the last");
+        p.deliver();
+        let (h, c) = p.frame(running(), running());
+        assert_eq!(
+            (h, c),
+            (vec![Action::ReleaseUpgrade], vec![Action::ReleaseUpgrade])
+        );
+        assert_eq!(p.release(HOST), Left::Gone, "no level on the card: play");
+        assert_eq!(p.release(CLIENT), Left::Gone);
+        // The held pickup is credited now: the host's level, in play.
+        p.levels(HOST, 1);
+        let (h, c) = p.frame(running(), running());
+        assert!(
+            h.is_empty() && c.is_empty(),
+            "nothing opens by itself: {h:?} {c:?}"
+        );
+        assert!(p.host.upgrade.active().is_none());
+        assert!(!p.open(HOST), "its key, later: its own round");
+        p.deliver();
+        assert_eq!(p.client.upgrade.active(), p.host.upgrade.active());
+    }
+
+    /// The host's pause key on its card while a pickup waits gives its pause
+    /// screen.
+    #[test]
+    fn the_pause_key_on_the_hosts_card_gives_the_pause_screen_while_a_pickup_waits() {
+        let mut p = host_pick_while_the_client_chooses();
+        p.host.pause_key_on_card();
+        let (h, c) = p.frame(running(), running());
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(h, vec![Action::ReleaseUpgrade], "the card goes");
+        assert_eq!(p.release(HOST), Left::Gone, "no chain");
+        let h = frames_until(&mut p, HOST, 2);
+        assert_eq!(h, vec![Action::PressPause], "the pause screen");
+        p.frame(paused(), running());
+        assert_eq!(
+            p.host.facts(p.t, true).upgrade,
+            Some(UpgradeWait::HeldPaused)
+        );
+        assert!(
+            p.host.upgrade.is_waiting_on(CLIENT),
+            "the round waits for the client"
+        );
+    }
+
+    /// After Esc the point stays on the card, and neither the round's release
+    /// nor the pause key's chains.
+    #[test]
+    fn after_esc_with_a_level_nothing_chains_from_the_card() {
+        fn esc_on_the_clients_screen() -> Pair {
+            let mut p = Pair::new(cfg());
+            p.frame(running(), running());
+            assert!(!p.open(HOST));
+            p.deliver();
+            let (_, c) = p.frame(running(), running());
+            assert_eq!(c, vec![Action::GotoUpgrade]);
+            assert!(p.open(CLIENT));
+            assert_eq!(p.decline(CLIENT), Left::Held, "Esc: held, the point kept");
+            p.deliver();
+            p
+        }
+        // The round's end.
+        let mut p = esc_on_the_clients_screen();
+        assert_eq!(p.pick(HOST), Left::Held, "the host's pick, the last");
+        p.deliver();
+        let (h, c) = p.frame(running(), running());
+        assert_eq!(
+            (h, c.clone()),
+            (vec![Action::ReleaseUpgrade], vec![Action::ReleaseUpgrade])
+        );
+        assert_eq!(p.release(HOST), Left::Gone);
+        assert_eq!(
+            p.release(CLIENT),
+            Left::Gone,
+            "no chain: the client plays, the point banked"
+        );
+        let (h, c) = p.frame(running(), running());
+        assert!(h.is_empty() && c.is_empty(), "{h:?} {c:?}");
+        // The pause key on the card while the host chooses.
+        let mut p = esc_on_the_clients_screen();
+        let (_, c) = p.frame(running(), running());
+        assert!(c.is_empty());
+        p.client.pause_key_on_card();
+        let (_, c) = p.frame(running(), running());
+        assert_eq!(c, vec![Action::ReleaseUpgrade]);
+        assert_eq!(p.release(CLIENT), Left::Gone, "no chain");
+        let (_, c) = p.frame(running(), running());
+        assert_eq!(c, vec![Action::PressPause], "the pause screen");
+        p.frame(running(), paused());
+        assert_eq!(
+            p.client.facts(p.t, true).upgrade,
+            Some(UpgradeWait::HeldPaused)
+        );
+    }
+
+    /// The tests reach the rules' screen hooks only through the game model.
+    #[test]
+    fn pair_tests_reach_the_screen_hooks_through_the_game_model() {
+        let src = include_str!("machine.rs");
+        let tests = src.split_once("\nmod tests {").map_or("", |(_, t)| t);
+        let mut raw = Vec::new();
+        for side in ["host", "client"] {
+            for hook in ["upgrade_leaving(", "upgrade_opened("] {
+                let call = format!(".{side}.{hook}");
+                raw.extend(tests.lines().filter(|l| l.contains(&call)).map(str::trim));
+            }
+        }
+        assert!(raw.is_empty(), "{raw:#?}");
     }
 }

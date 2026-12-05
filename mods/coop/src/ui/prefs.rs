@@ -172,6 +172,14 @@ mod tests {
         assert!(locked.is_dir());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temp file");
 
+        // Partner Fade's rows into a file that can't be read: refused too.
+        let fade = [
+            ("partner_fade", "0".to_owned()),
+            ("partner_fade_near", "false".to_owned()),
+        ];
+        assert!(save(&path, crate::NDML_DEFAULT_CONFIG, &fade).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
         // No file: the shipped defaults with the change.
         let fresh = dir.join("fresh.toml");
         save(&fresh, crate::NDML_DEFAULT_CONFIG, &change).unwrap();
@@ -214,6 +222,8 @@ mod tests {
                     ("color", toml_str("red")),
                     ("show_names", "false".into()),
                     ("show_marker", "true".into()),
+                    ("partner_fade", "60".into()),
+                    ("partner_fade_near", "false".into()),
                 ],
             )
             .unwrap();
@@ -226,6 +236,10 @@ mod tests {
             let c: crate::config::Config = ndml_sdk::config::load(&path, shipped).unwrap();
             assert_eq!(c.color, "red");
             assert!(!c.show_names && c.show_marker);
+            // Partner Fade's two rows, as a restart reads them.
+            let (s, warn) = c.validate();
+            assert!(warn.is_empty(), "{warn:?}");
+            assert_eq!((s.partner_fade, s.partner_fade_near), (60, false));
             if start.is_some() {
                 assert_eq!(c.port, 7800, "the old file's value kept");
             }

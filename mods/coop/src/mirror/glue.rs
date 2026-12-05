@@ -32,7 +32,7 @@
 // One tick function per side reads and sends in one pass.
 #![allow(clippy::too_many_lines, clippy::single_match_else, clippy::unused_self)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -42,8 +42,8 @@ use ndml_net::msg::{NetId, PeerId};
 use ndml_sdk::{Builtin, Call, Instance, ModContext, Script, Value};
 
 use super::{
-    MirrorSettings, Read, Receiver, Sender, Shown, is_local_aid, is_player_family, is_screen_ui,
-    leader_changes,
+    MirrorSettings, Proxy, ProxyWrite, Read, Receiver, Sender, Shown, class, id_key, is_local_aid,
+    is_player_family, is_screen_ui, leader_changes, object_classes, proxy_writes,
 };
 
 mod draw;
@@ -72,6 +72,7 @@ struct H {
     activate: Option<Builtin>,
     destroy: Option<Builtin>,
     exists: Option<Builtin>,
+    object_exists: Option<Builtin>,
     name: Option<Builtin>,
     parent: Option<Builtin>,
     asset: Option<Builtin>,
@@ -131,15 +132,6 @@ const FOLLOW_RESEND: i16 = 2;
 /// A leader change rides with its key's poses this many owner frames
 /// (besides its reliable message): one lost frame does not lose it.
 const FRAME_LEADER_SENDS: u8 = 3;
-
-#[derive(Debug, Default)]
-struct Proxy {
-    id: Option<Value>,
-    sprite: Option<i32>,
-    depth: Option<i32>,
-    /// The partner's object it stands for (its look), for the idle pool.
-    object: u16,
-}
 
 #[derive(Debug, Default)]
 struct State {
@@ -219,6 +211,134 @@ struct State {
     /// Viewer: the frame and the proxies drawn with the ending's shift in
     /// it ([`MirrorHooks::move_shifted`]).
     shifted_ids: (u64, Vec<Value>),
+    /// Objects drawn as part of a ship ([`super::fade::is_ship_part`]): never
+    /// faded.
+    ship_parts: HashSet<u32>,
+    /// Viewer: this game's clock at the last frame applied, ms.
+    applied_ms: Option<u32>,
+}
+
+impl State {
+    /// Viewer: `key` is drawn by proxy `id` from this frame on.
+    fn give_proxy(&mut self, key: u16, id: Value, object: u16) {
+        if let Some(k) = id_key(&id) {
+            self.draw_view.proxy_of.insert(k, (key, object));
+        }
+        let since = self.frame;
+        self.proxies.insert(
+            key,
+            Proxy {
+                id: Some(id),
+                object,
+                since,
+                ..Proxy::default()
+            },
+        );
+    }
+
+    /// Viewer: the proxies drawn this frame for the partner's instances of
+    /// `objects`.
+    fn drawn_proxies(&self, objects: &[u16]) -> Vec<super::DrawnProxy> {
+        let Some(owner) = self.partner.filter(|p| self.active && self.me != Some(*p)) else {
+            return Vec::new();
+        };
+        self.proxies
+            .iter()
+            .filter(|(_, p)| objects.contains(&p.object))
+            .filter_map(|(&key, p)| {
+                Some(super::DrawnProxy {
+                    owner,
+                    key,
+                    object: p.object,
+                    id: p.id.clone()?,
+                    age: self.frame.saturating_sub(p.since),
+                })
+            })
+            .collect()
+    }
+
+    /// The mirror goes inactive: the run's tables start again. The proxies and
+    /// the tables that name them are left to [`MirrorHooks::release_proxies`].
+    fn end_run(&mut self) {
+        let Self {
+            active,
+            // Kept: the session's run key, and the frame count, which only
+            // grows.
+            run: _,
+            frame: _,
+            shifted_ids: _,
+            // Kept: what this game's objects are, and this game's peer.
+            families: _,
+            gui: _,
+            aids: _,
+            names: _,
+            ship: _,
+            powers: _,
+            attack: _,
+            painter: _,
+            foreign: _,
+            path_reads: _,
+            resolved: _,
+            ship_parts: _,
+            me: _,
+            // The run's: started again below.
+            draw_owner,
+            draw_view,
+            lineage,
+            create_depth,
+            reflect_open,
+            reflects,
+            sender,
+            receiver,
+            partner,
+            last_send_ms,
+            leaders_sent,
+            leaders_carried,
+            leader_at,
+            leaders,
+            leader_seen,
+            frozen_seen,
+            leader_changes,
+            applied_ms,
+            // Left to `release_proxies`.
+            proxies: _,
+            proxy_ids: _,
+            pool: _,
+            pooled: _,
+            wanting: _,
+        } = self;
+        *active = false;
+        *draw_owner = draw::OwnerDraw::default();
+        draw_view.clear();
+        lineage.clear();
+        create_depth.clear();
+        reflect_open.clear();
+        reflects.clear();
+        *sender = Sender::default();
+        receiver.clear();
+        *partner = None;
+        *last_send_ms = None;
+        leaders_sent.clear();
+        leaders_carried.clear();
+        leader_at.clear();
+        leaders.clear();
+        leader_seen.clear();
+        *frozen_seen = false;
+        leader_changes.clear();
+        *applied_ms = None;
+    }
+
+    /// A run tick of `run`: whether it begins another run than the last tick's
+    /// ([`super::next_run`]). Another run ends the last one here as
+    /// [`Self::end_run`]. The proxies are the caller's to let go.
+    fn begin_run(&mut self, run: (usize, Option<u64>)) -> bool {
+        let (new, kept) = super::next_run(self.run, run);
+        self.run = Some(kept);
+        if new {
+            self.end_run();
+        }
+        new
+    }
 }
 
 /// The mirror's hooks and state.
@@ -227,6 +347,8 @@ pub struct MirrorHooks {
     settings: MirrorSettings,
     h: H,
     dh: draw::DrawH,
+    /// The variable slots of [`draw::PATH_READS`] (`draw::path_slots`).
+    draw_slots: HashMap<&'static str, ndml_sdk::Variable>,
     observed: draw::Observed,
     st: Mutex<State>,
 }
@@ -246,6 +368,8 @@ pub struct MirrorInput {
     /// The game is frozen (pause, upgrade screen): nothing is sent and no
     /// proxy is touched.
     pub frozen: bool,
+    /// This frame's Partner Fade ([`super::fade`]).
+    pub fade: super::fade::FadeView,
 }
 
 /// Set while the viewer makes a proxy ([`MirrorHooks::assign_proxies`]):
@@ -257,13 +381,6 @@ static MAKING_PROXY: AtomicBool = AtomicBool::new(false);
 #[must_use]
 pub fn making_proxy() -> bool {
     MAKING_PROXY.load(Ordering::Relaxed)
-}
-
-fn id_key(v: &Value) -> Option<u64> {
-    match v {
-        Value::Ref(p) => Some(*p),
-        other => other.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64),
-    }
 }
 
 fn object_of(inst: &Instance<'_>) -> Option<u32> {
@@ -305,6 +422,7 @@ impl MirrorHooks {
                 activate: b("instance_activate_object"),
                 destroy: b("instance_destroy"),
                 exists: b("instance_exists"),
+                object_exists: b("object_exists"),
                 name: b("object_get_name"),
                 parent: b("object_get_parent"),
                 asset: b("asset_get_index"),
@@ -314,6 +432,7 @@ impl MirrorHooks {
                 leader: ctx.variable("leader").ok(),
             },
             dh: draw::DrawH::resolve(ctx),
+            draw_slots: draw::path_slots(ctx),
             observed: draw::Observed::default(),
             settings,
             st: Mutex::new(st),
@@ -556,6 +675,12 @@ impl MirrorHooks {
         found
     }
 
+    /// Whether object index `obj` from the partner's messages is an object of
+    /// this game (`world::glue::object_here`).
+    fn object_here(&self, call: &Call<'_>, obj: u32) -> bool {
+        crate::world::glue::object_here(call, self.h.object_exists, obj)
+    }
+
     /// Classify an object by its name and ancestors' names (cached).
     fn classify(&self, call: &Call<'_>, object: u32) -> bool {
         if let Some(&f) = self.lock().families.get(&object) {
@@ -599,6 +724,9 @@ impl MirrorHooks {
         if is_local_aid(&refs) {
             st.aids.insert(object);
         }
+        if super::fade::is_ship_part(&refs) {
+            st.ship_parts.insert(object);
+        }
         st.names
             .insert(object, chain.first().cloned().unwrap_or_default());
         fam
@@ -617,21 +745,10 @@ impl MirrorHooks {
             return Vec::new();
         }
         self.resolve(call);
-        // A run straight after a run: let the last run's proxies and poses go.
-        let new_run = {
-            let mut st = self.lock();
-            // The session's rule (`state.rs` `run_frame`): another controller,
-            // or another start stamp where both are known.
-            let (key, stamp) = input.run;
-            let new = st
-                .run
-                .is_some_and(|(k, s)| k != key || (s.is_some() && stamp.is_some() && s != stamp));
-            let kept = st.run.filter(|_| !new).and_then(|r| r.1);
-            st.run = Some((key, stamp.or(kept)));
-            new
-        };
+        // A run straight after a run ([`State::begin_run`]): the last run ends
+        // here, and its proxies are let go.
+        let new_run = self.lock().begin_run(input.run);
         if new_run {
-            self.lock().receiver.new_run();
             let (n, there) = self.release_proxies(call);
             log::info!(
                 "co-op mirror: a new run; {n} proxies of the last let go ({there} of them still there)"
@@ -675,16 +792,13 @@ impl MirrorHooks {
     ) -> Vec<Message> {
         self.lock().create_depth.clear();
         let mut leader_ids: Vec<(usize, Value)> = Vec::new();
-        let (families, lineage, gui, aids, attack, skip) = {
+        let (class, lineage) = {
             let st = self.lock();
+            // Not sent: the proxies' object, with or without the painter.
+            let skip = st.attack.into_iter().chain(st.painter);
             (
-                st.families.clone(),
+                object_classes(&st.families, &st.gui, &st.aids, &st.lineage, skip),
                 st.lineage.clone(),
-                st.gui.clone(),
-                st.aids.clone(),
-                st.attack,
-                // The proxies' object is not sent.
-                st.painter.into_iter().collect::<Vec<u32>>(),
             )
         };
         let mut reads = Vec::new();
@@ -693,28 +807,26 @@ impl MirrorHooks {
         let mut alive_lineage = HashSet::new();
         let _ = call.with(&Value::Real(ALL), |inst, _| {
             let Some(o) = object_of(&inst) else { return };
-            if Some(o) == attack || skip.contains(&o) {
+            let c = class.get(o as usize).copied().unwrap_or(0);
+            if c & class::SKIP != 0 {
                 return;
             }
             let key = inst.key();
-            let fam = match families.get(&o) {
-                Some(&f) => f,
-                None => {
-                    unknown.insert(o);
-                    false
-                }
-            };
-            let lin = lineage.contains(&(key, o)) && !gui.contains(&o);
+            let fam = c & class::FAMILY != 0;
+            if c & class::KNOWN == 0 {
+                unknown.insert(o);
+            }
+            let lin = c & class::LINEAGE != 0 && c & class::GUI == 0 && lineage.contains(&(key, o));
             if lin {
                 alive_lineage.insert((key, o));
                 // Not sent before its object is classified (below): it
                 // may be screen UI or an aiming aid, which are never sent.
-                if !families.contains_key(&o) {
+                if c & class::KNOWN == 0 {
                     return;
                 }
             }
             // The ship's aiming aids: the partner's screen shows its own.
-            if aids.contains(&o) {
+            if c & class::AID != 0 {
                 return;
             }
             if !(fam || lin) {
@@ -1037,13 +1149,45 @@ impl MirrorHooks {
         self.lock()
             .draw_view
             .advance(shown.iter().map(|s| (s.key, s.at)), t);
-        for s in &shown {
-            let have = self.lock().proxies.get(&s.key).and_then(|p| p.id.clone());
+        // Partner Fade tells the ship's parts from the rest by object name. An
+        // index this game lacks never reaches the name lookups.
+        if !input.fade.off() {
+            let objects: BTreeSet<u32> = shown.iter().map(|s| u32::from(s.look.object)).collect();
+            for o in objects {
+                if self.lock().families.contains_key(&o) || self.object_here(call, o) {
+                    self.classify(call, o);
+                }
+            }
+        }
+        let writes = {
+            let mut st = self.lock();
+            let dt_s = st.applied_ms.map_or(0.0, |last| {
+                f64::from(input.now_ms.wrapping_sub(last).min(1000)) / 1000.0
+            });
+            st.applied_ms = Some(input.now_ms);
+            let st = &mut *st;
+            let faded = |_| ();
+            proxy_writes(
+                &mut st.proxies,
+                &st.draw_view,
+                &st.ship_parts,
+                &shown,
+                &input.fade,
+                dt_s,
+                faded,
+            )
+        };
+        // Keys whose proxy took its look's sprite or depth this frame.
+        let mut looks: Vec<(u16, i32, i32)> = Vec::new();
+        for (s, w) in shown.iter().zip(&writes) {
             // None: over this frame's create cap (see `assign_proxies`).
-            let Some(id) = have else { continue };
-            if self.apply(call, &id, s) {
+            let Some(w) = w else { continue };
+            if self.apply(call, s, w) {
+                if w.sprite || w.depth {
+                    looks.push((s.key, s.look.sprite, s.look.depth));
+                }
                 if shifted.contains(&s.key) {
-                    shifted_ids.push(id.clone());
+                    shifted_ids.push(w.id.clone());
                 }
             } else {
                 // Its instance is gone (or deactivated past waking): the
@@ -1051,12 +1195,21 @@ impl MirrorHooks {
                 // proxy never stays tracked and absent.
                 let mut st = self.lock();
                 st.proxies.remove(&s.key);
-                if let Some(k) = id_key(&id) {
+                if let Some(k) = id_key(&w.id) {
                     st.proxy_ids.remove(&k);
                     st.draw_view.proxy_of.remove(&k);
                 }
                 drop(st);
-                self.destroy_own(call, id);
+                self.destroy_own(call, w.id.clone());
+            }
+        }
+        if !looks.is_empty() {
+            let mut st = self.lock();
+            for (key, sprite, depth) in looks {
+                if let Some(p) = st.proxies.get_mut(&key) {
+                    p.sprite = Some(sprite);
+                    p.depth = Some(depth);
+                }
             }
         }
         self.lock().shifted_ids = (frame, shifted_ids);
@@ -1077,17 +1230,7 @@ impl MirrorHooks {
                 let object = s.look.object;
                 if let Some(id) = st.pool.get_mut(&object).and_then(Vec::pop) {
                     st.pooled -= 1;
-                    if let Some(k) = id_key(&id) {
-                        st.draw_view.proxy_of.insert(k, (s.key, object));
-                    }
-                    st.proxies.insert(
-                        s.key,
-                        Proxy {
-                            id: Some(id),
-                            object,
-                            ..Proxy::default()
-                        },
-                    );
+                    st.give_proxy(s.key, id, object);
                     st.wanting.remove(&s.key);
                     continue;
                 }
@@ -1110,16 +1253,8 @@ impl MirrorHooks {
             st.wanting.remove(&key);
             if let Some(k) = id_key(&id) {
                 st.proxy_ids.insert(k);
-                st.draw_view.proxy_of.insert(k, (key, s.look.object));
             }
-            st.proxies.insert(
-                key,
-                Proxy {
-                    id: Some(id),
-                    object: s.look.object,
-                    ..Proxy::default()
-                },
-            );
+            st.give_proxy(key, id, s.look.object);
         }
     }
 
@@ -1133,17 +1268,10 @@ impl MirrorHooks {
             > 0
     }
 
-    /// Write a proxy's pose and look. False when its instance is gone.
-    fn apply(&self, call: &Call<'_>, id: &Value, s: &Shown) -> bool {
-        let (want_sprite, want_depth, drawable) = {
-            let st = self.lock();
-            let p = st.proxies.get(&s.key);
-            (
-                p.and_then(|p| p.sprite) != Some(s.look.sprite),
-                p.and_then(|p| p.depth) != Some(s.look.depth),
-                Self::drawable(&st, s),
-            )
-        };
+    /// Write a proxy's pose and look ([`proxy_writes`]). False when its
+    /// instance is gone.
+    fn apply(&self, call: &Call<'_>, s: &Shown, w: &ProxyWrite) -> bool {
+        let id = &w.id;
         let n = call
             .with(id, |inst, _| {
                 let set = |n: &str, v: f64| {
@@ -1154,12 +1282,12 @@ impl MirrorHooks {
                 set("image_angle", s.angle);
                 set("image_xscale", s.xscale);
                 set("image_yscale", s.yscale);
-                set("image_alpha", s.alpha);
+                set("image_alpha", w.alpha);
                 set("image_blend", f64::from(s.look.blend));
                 set("image_index", s.frame);
                 set("image_speed", 0.0);
-                set("visible", if drawable { 1.0 } else { 0.0 });
-                if want_depth {
+                set("visible", if w.drawable { 1.0 } else { 0.0 });
+                if w.depth {
                     set("depth", f64::from(s.look.depth));
                 }
             })
@@ -1167,7 +1295,7 @@ impl MirrorHooks {
         if n == 0 {
             return false;
         }
-        if want_sprite {
+        if w.sprite {
             // No sprite: none on the proxy either (the painter object has
             // one of its own, which its code's `draw_self` would show).
             if s.look.sprite < 0
@@ -1176,25 +1304,11 @@ impl MirrorHooks {
                 let _ =
                     call.call_builtin(b, &[id.clone(), "sprite_index".into(), Value::Real(-1.0)]);
             }
-            let ok = s.look.sprite >= 0 && self.set_sprite(call, id, s.look.sprite);
-            let mut st = self.lock();
-            if let Some(p) = st.proxies.get_mut(&s.key) {
-                p.sprite = Some(s.look.sprite);
-                if !ok && s.look.sprite >= 0 {
-                    log::debug!("co-op mirror: sprite {} not set", s.look.sprite);
-                }
+            if s.look.sprite >= 0 && !self.set_sprite(call, id, s.look.sprite) {
+                log::debug!("co-op mirror: sprite {} not set", s.look.sprite);
             }
         }
-        if want_depth && let Some(p) = self.lock().proxies.get_mut(&s.key) {
-            p.depth = Some(s.look.depth);
-        }
         true
-    }
-
-    /// Whether a proxy is drawn: visible on the owner, and with a sprite or
-    /// with Draw code of its own the viewer runs (trails have no sprite).
-    fn drawable(st: &State, s: &Shown) -> bool {
-        s.look.visible && (s.look.sprite >= 0 || st.draw_view.runs_code(s.look.object))
     }
 
     fn set_sprite(&self, call: &Call<'_>, id: &Value, sprite: i32) -> bool {
@@ -1275,17 +1389,9 @@ impl MirrorHooks {
 
     /// Lookup, viewer side: the proxies drawn here this frame for the
     /// partner's instances of `objects` (the owner's object indices, as in
-    /// `MirrorLook.object`): (owner, key, object, proxy). Read-only.
-    pub fn proxies_of(&self, objects: &[u16]) -> Vec<(PeerId, u16, u16, Value)> {
-        let st = self.lock();
-        let Some(owner) = st.partner.filter(|p| st.active && st.me != Some(*p)) else {
-            return Vec::new();
-        };
-        st.proxies
-            .iter()
-            .filter(|(_, p)| objects.contains(&p.object))
-            .filter_map(|(k, p)| p.id.clone().map(|id| (owner, *k, p.object, id)))
-            .collect()
+    /// `MirrorLook.object`). Read-only.
+    pub fn proxies_of(&self, objects: &[u16]) -> Vec<super::DrawnProxy> {
+        self.lock().drawn_proxies(objects)
     }
 
     /// The proxies' instances, idle ones included.
@@ -1343,25 +1449,105 @@ impl MirrorHooks {
             if !st.active {
                 return;
             }
-            st.active = false;
-            st.last_send_ms = None;
-            st.receiver.clear();
-            st.sender = Sender::default();
-            st.lineage.clear();
-            st.create_depth.clear();
-            st.reflect_open.clear();
-            st.reflects.clear();
-            st.draw_view.clear();
-            st.draw_owner = draw::OwnerDraw::default();
-            st.leaders.clear();
-            st.leader_seen.clear();
-            st.frozen_seen = false;
-            st.leaders_sent.clear();
-            st.leaders_carried.clear();
-            st.leader_at.clear();
+            st.end_run();
             log::info!("co-op mirror: run inactive");
-            st.partner = None;
         }
         self.release_proxies(call);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A leader change still waiting when the run ends is not taken in the next
+    /// run.
+    #[test]
+    fn a_pending_leader_change_does_not_survive_the_runs_end() {
+        let mut st = State {
+            active: true,
+            applied_ms: Some(40),
+            ..State::default()
+        };
+        let leader = MirrorLeader::new(7, Some(30), 1.0, 2.0);
+        st.leader_changes.push((5_000, 7, Some(leader)));
+        st.end_run();
+        assert!(!st.active);
+        let due = super::super::take_due_leaders(
+            &mut st.leader_changes,
+            &st.leaders,
+            &HashMap::new(),
+            5_000,
+        );
+        assert!(due.is_empty(), "taken in the next run: {due:?}");
+        assert_eq!(st.applied_ms, None, "the fade eases from a new start");
+    }
+
+    /// A run straight after a run ends the last one. Ticks of the same run end
+    /// nothing, a start stamp learnt late included.
+    #[test]
+    fn a_run_straight_after_a_run_ends_the_last() {
+        let mut st = State::default();
+        assert!(!st.begin_run((1, None)), "the first run ends nothing");
+        st.active = true;
+        let leader = MirrorLeader::new(7, Some(30), 1.0, 2.0);
+        st.leader_changes.push((5_000, 7, Some(leader)));
+        st.leaders.insert(7, leader);
+        st.leaders_sent.insert(9, leader);
+        assert!(
+            !st.begin_run((1, Some(77))),
+            "the same run, its stamp learnt"
+        );
+        assert!(!st.begin_run((1, None)), "the same run");
+        assert_eq!(st.leader_changes.len(), 1, "kept within a run");
+        assert!(st.begin_run((2, None)), "another controller");
+        assert!(!st.active);
+        assert!(
+            st.leader_changes.is_empty() && st.leaders.is_empty() && st.leaders_sent.is_empty()
+        );
+        let due = super::super::take_due_leaders(
+            &mut st.leader_changes,
+            &st.leaders,
+            &HashMap::new(),
+            5_000,
+        );
+        assert!(due.is_empty(), "taken in the next run: {due:?}");
+        assert!(
+            !st.begin_run((2, Some(88))),
+            "the same run, its stamp learnt"
+        );
+        assert!(st.begin_run((2, Some(89))), "another start stamp");
+    }
+
+    /// A proxy's age counts from the frame its key got it, and the key's next
+    /// instance starts again.
+    #[test]
+    fn a_proxys_age_counts_from_the_frame_its_key_got_it() {
+        let mut st = State {
+            active: true,
+            me: Some(PeerId(1)),
+            partner: Some(PeerId(2)),
+            frame: 100,
+            ..State::default()
+        };
+        st.give_proxy(7, Value::Real(100_007.0), 40);
+        st.give_proxy(8, Value::Real(100_008.0), 41);
+        st.frame = 600;
+        let ages = |st: &State| -> Vec<(u16, u64)> {
+            st.drawn_proxies(&[40])
+                .iter()
+                .map(|p| (p.key, p.age))
+                .collect()
+        };
+        assert_eq!(
+            ages(&st),
+            [(7, 500)],
+            "drawn 500 frames before its first test"
+        );
+        // Its instance gone, the key's next instance starts again.
+        st.proxies.remove(&7);
+        st.give_proxy(7, Value::Real(100_009.0), 40);
+        st.frame = 605;
+        assert_eq!(ages(&st), [(7, 5)]);
     }
 }

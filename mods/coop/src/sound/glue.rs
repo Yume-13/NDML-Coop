@@ -114,6 +114,28 @@ fn inside(c: &'static std::thread::LocalKey<Cell<u32>>) -> bool {
     c.with(Cell::get) > 0
 }
 
+/// Puts every depth and flag this module keeps across a call back at rest (the frame
+/// boundary). Returns true when one was still raised.
+pub(crate) fn reset_depths() -> bool {
+    let mut raised = false;
+    for c in [&DEATH, &SCREEN, &WAVE] {
+        raised |= c.with(|d| d.replace(0)) > 0;
+    }
+    raised |= WAVE_MUSIC.with(|w| w.replace((0, None))).0 > 0;
+    raised |= OWN_CALL.with(|o| o.replace(false));
+    raised
+}
+
+/// Raises every depth and flag that [`reset_depths`] covers.
+#[cfg(test)]
+pub(crate) fn raise_every_depth_for_test() {
+    for c in [&DEATH, &SCREEN, &WAVE] {
+        c.with(|d| d.set(1));
+    }
+    WAVE_MUSIC.with(|w| w.set((1, Some((0.5, 100.0)))));
+    OWN_CALL.with(|o| o.set(true));
+}
+
 /// Run `f` with [`OWN_CALL`] set (this module's own sound calls).
 fn own_call<T>(f: impl FnOnce() -> T) -> T {
     OWN_CALL.with(|o| o.set(true));
@@ -1550,6 +1572,22 @@ mod tests {
         let mut tx = next.tx;
         let m = tx.frame(false, true, true).and_then(|f| f.music);
         assert_eq!(m.map(|m| m.boss_end), Some(1));
+    }
+
+    /// A depth left raised by an `after` that never ran is back at zero after the
+    /// frame boundary.
+    #[test]
+    fn depths_an_after_never_closed_are_back_at_zero_at_the_frame_boundary() {
+        raise_every_depth_for_test();
+        assert!(inside(&DEATH) && inside(&SCREEN) && inside(&WAVE));
+        assert!(reset_depths(), "found raised");
+        for c in [&DEATH, &SCREEN, &WAVE] {
+            assert!(!inside(c));
+        }
+        assert_eq!(WAVE_MUSIC.with(Cell::get).0, 0);
+        assert!(WAVE_MUSIC.with(Cell::get).1.is_none());
+        assert!(!OWN_CALL.with(Cell::get));
+        assert!(!reset_depths(), "nothing open");
     }
 
     #[test]

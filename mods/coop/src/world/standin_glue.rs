@@ -122,6 +122,7 @@ pub(super) fn register(ctx: &ModContext, w: &std::sync::Arc<WorldHooks>) {
             log::warn!(
                 "co-op stand-in: {e}; on the host, enemy code that names the player by name finds the host's ship even when it is after the joining player"
             );
+            crate::loadout_glue::note_failed(super::names::STANDIN_OBSERVERS);
             return;
         }
     }
@@ -129,9 +130,12 @@ pub(super) fn register(ctx: &ModContext, w: &std::sync::Arc<WorldHooks>) {
     for name in standin::DEATH_SCRIPTS {
         match ctx.hook(name, death_before, death_after) {
             Ok(()) => wrapped += 1,
-            Err(e) => log::warn!(
-                "co-op stand-in: {e}; a death inside a bracket runs with the ship standing in"
-            ),
+            Err(e) => {
+                log::warn!(
+                    "co-op stand-in: {e}; a death inside a bracket runs with the ship standing in"
+                );
+                crate::loadout_glue::note_failed(super::names::STANDIN_DEATHS);
+            }
         }
     }
     log::info!(
@@ -495,7 +499,7 @@ impl WorldHooks {
                     .host
                     .live
                     .iter()
-                    .filter_map(|(k, s)| s.target.map(|p| (*k, p)));
+                    .filter_map(|(k, _, s)| s.target.map(|p| (k, p)));
                 Plan::new(me, st.local.id.clone(), stand, st.host.assignments(), shots)
             })
         };

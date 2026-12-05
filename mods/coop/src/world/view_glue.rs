@@ -41,13 +41,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ndml_net::msg::{Message, PeerId, StateValue, WorldCall, WorldView};
 use ndml_sdk::{Builtin, Call, ModContext, Script, Value, Variable};
 
 use super::{PartnerView, ROLE_CLIENT, ROLE_HOST, WorldHooks};
+use crate::hook_safety::CallDepth;
+use crate::world::marks;
 
 /// The wave director's values a joining game reads (sent on change).
 #[path = "director_glue.rs"]
@@ -190,9 +191,6 @@ const SYNCED_BODIES: [&str; 4] = [
     "oCelestialBodyFlicker",
     "oStarEaterBGObject",
 ];
-/// The pseudo-call carrying the host's body list (`sprite, x, y` each); not
-/// a script, so a build that does not know it skips it.
-const BODY_LIST: &str = "ndml:bodies";
 /// Frames between the host's body lists.
 const BODY_LIST_EVERY: u64 = 60;
 
@@ -239,9 +237,11 @@ struct ViewHandles {
 }
 
 static VH: OnceLock<ViewHandles> = OnceLock::new();
-/// Host: world calls being recorded now (nested), so the creates hook notes
-/// what they make; otherwise it returns after this load.
-static RECORDING: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    /// Host: world calls being recorded now (nested), so the creates hook
+    /// notes what they make; otherwise it returns after this read.
+    static RECORDING: CallDepth = const { CallDepth::new() };
+}
 /// The newest world call this game made (any role).
 static LAST_CALL: Mutex<Option<WorldCall>> = Mutex::new(None);
 
@@ -268,7 +268,7 @@ pub(super) struct ViewState {
     replaying: bool,
     /// Host: each world call being recorded (nested): its index in
     /// `out_calls` (a host's), and the world spawns there were before it.
-    recording: Vec<(Option<usize>, HashSet<usize>)>,
+    recording: Vec<(Option<usize>, HashSet<crate::ids::InstKey>)>,
     /// Host: what was made while a call was recorded (key, object).
     recorded_made: Vec<(usize, u32)>,
     /// Client: the world spawns the host's last call that built a scheme
@@ -404,14 +404,20 @@ fn active_ids(call: &Call<'_>, object: u32) -> Vec<(u64, Value)> {
     out
 }
 
-/// Before a replayed call: its world spawns' copies it could not have seen
-/// on the host, deactivated (returned, to activate after).
-fn hide_made(call: &Call<'_>, h: &ViewHandles, made: &[(u32, u32)]) -> Vec<Value> {
+/// Before a replayed call: its world spawns' copies it could not have seen on
+/// the host, deactivated (returned, to activate after), of the objects `here`
+/// takes.
+fn hide_made(
+    call: &Call<'_>,
+    h: &ViewHandles,
+    made: &[(u32, u32)],
+    here: impl Fn(u32) -> bool,
+) -> Vec<Value> {
     let Some(deactivate) = h.deactivate else {
         return Vec::new();
     };
     let mut hidden = Vec::new();
-    for &(o, before) in made {
+    for &(o, before) in made.iter().filter(|(o, _)| here(*o)) {
         for id in beyond(active_ids(call, o), before) {
             match call.call_builtin(deactivate, std::slice::from_ref(&id)) {
                 Ok(_) => hidden.push(id),
@@ -563,7 +569,7 @@ impl WorldHooks {
     }
 
     /// Host, every [`BODY_LIST_EVERY`] run frames: its background bodies
-    /// (sprite, x, y each) as the [`BODY_LIST`] pseudo-call.
+    /// (sprite, x, y each) as the [`marks::BODIES_CALL`] pseudo-call.
     fn view_bodies_host(&self, call: &Call<'_>, now_ms: u32) -> Option<Message> {
         let frame = self.lock().frame;
         if !frame.is_multiple_of(BODY_LIST_EVERY) || self.lock().frozen {
@@ -582,7 +588,7 @@ impl WorldHooks {
             .collect();
         Some(Message::WorldCall(WorldCall {
             time_ms: now_ms,
-            script: BODY_LIST.to_owned(),
+            script: marks::BODIES_CALL.to_owned(),
             args,
         }))
     }
@@ -684,11 +690,11 @@ impl WorldHooks {
     /// Client: take the view messages out of the inbox.
     pub(super) fn view_inbox(&self, inbox: &mut Vec<Message>) {
         inbox.retain(|m| match m {
-            Message::WorldCall(c) if c.script == phase::PHASE_CALL => {
+            Message::WorldCall(c) if c.script == marks::PHASE_CALL => {
                 self.phase_take(c);
                 false
             }
-            Message::WorldCall(c) if c.script == director::DIRECTOR_CALL => {
+            Message::WorldCall(c) if c.script == marks::DIRECTOR_CALL => {
                 self.director_take(c);
                 false
             }
@@ -714,7 +720,7 @@ impl WorldHooks {
                 }
                 false
             }
-            Message::WorldCall(c) if c.script == BODY_LIST => {
+            Message::WorldCall(c) if c.script == marks::BODIES_CALL => {
                 st.view.host_bodies = Some(
                     c.args
                         .as_chunks::<3>()
@@ -788,7 +794,7 @@ impl WorldHooks {
             let made = made_of(&inputs);
             let before = Self::scheme(call);
             self.lock().view.replaying = true;
-            let hidden = hide_made(call, h, &made);
+            let hidden = hide_made(call, h, &made, |o| self.object_here(call, o));
             let r = call.call_script(script, &args);
             show_again(call, h, &hidden);
             // A call that changed the scheme built a backdrop with it.
@@ -1197,7 +1203,7 @@ impl WorldHooks {
                 .map_or_else(Vec::new, |x| x.1.clone())
         };
         self.lock().view.replaying = true;
-        let hidden = hide_made(call, h, &made);
+        let hidden = hide_made(call, h, &made, |o| self.object_here(call, o));
         let r = call.call_script(script, &[Value::Real(host)]);
         show_again(call, h, &hidden);
         let now = Self::scheme(call);
@@ -1305,10 +1311,14 @@ impl WorldHooks {
                 if script == CALL_AT_START {
                     *LAST_CALL.lock().unwrap_or_else(PoisonError::into_inner) = Some(made);
                 }
-                // What the call makes, noted until its end.
-                let before = st.deps.world.clone();
+                // What the call makes, noted until its end (the outermost
+                // starts afresh).
+                if RECORDING.with(|r| r.enter("the host's world-call recording depth")) {
+                    st.view.recording.clear();
+                    st.view.recorded_made.clear();
+                }
+                let before = st.deps.world_spawns();
                 st.view.recording.push((at, before));
-                RECORDING.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -1323,14 +1333,8 @@ impl WorldHooks {
             let Some((at, before)) = st.view.recording.pop() else {
                 return;
             };
-            RECORDING.fetch_sub(1, Ordering::Relaxed);
-            let fresh: Vec<u32> = st
-                .view
-                .recorded_made
-                .iter()
-                .filter(|(k, _)| st.deps.world.contains(k) && !before.contains(k))
-                .map(|x| x.1)
-                .collect();
+            RECORDING.with(CallDepth::leave);
+            let fresh = st.deps.fresh_world_spawns(&st.view.recorded_made, &before);
             if st.view.recording.is_empty() {
                 st.view.recorded_made.clear();
             }
@@ -1385,7 +1389,7 @@ impl WorldHooks {
 
     /// After a create while a world call is recorded (host): what it made.
     pub(super) fn view_create_after(&self, call: &Call<'_>) {
-        if RECORDING.load(Ordering::Relaxed) == 0 {
+        if !RECORDING.with(CallDepth::inside) {
             return;
         }
         let Some(id) = call.result() else { return };

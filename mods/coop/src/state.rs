@@ -374,6 +374,12 @@ impl Core {
         self.left_run.contains(&peer)
     }
 
+    /// The last run frame was its run's first: per-run state starts again.
+    #[must_use]
+    pub fn run_first_frame(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| r.frame == 1)
+    }
+
     /// The current run started linked.
     #[must_use]
     pub fn coop_run(&self) -> bool {
@@ -422,9 +428,9 @@ impl Core {
     pub fn handle(&mut self, ev: Event, now: Instant, now_ms: u32) -> Vec<Out> {
         match ev {
             Event::Connected { peer, addr } => {
-                if self.solo_refusing && !peer.is_host() {
-                    // Hosting began mid-run: turned away as any newcomer
-                    // during a run is.
+                if self.solo_refusing {
+                    // A link made during a solo run, from either role, is
+                    // turned away as any newcomer during a run is.
                     self.note(
                         format!(
                             "turned away {}: this game is in a solo run",
@@ -458,7 +464,7 @@ impl Core {
                     outs.push(Out::Send(peer, Message::Welcome { peer, peers: 2 }));
                 }
                 if std::mem::take(&mut self.owe_run_left) {
-                    log::info!("co-op: telling {peer} we left the run during the lost link");
+                    log::info!("co-op: telling {peer} this game left the run during the lost link");
                     outs.push(Out::Send(peer, Message::RunLeft { peer: self.me() }));
                 } else if self.run.is_none() {
                     // A partner in a run with this game takes it as a leave.
@@ -890,6 +896,12 @@ impl Core {
         self.local.downed = downed;
     }
 
+    /// Whether this player's ship is down ([`Self::set_downed`]).
+    #[must_use]
+    pub fn local_downed(&self) -> bool {
+        self.local.downed
+    }
+
     /// Hull and flags from `oPowers` this frame.
     pub fn set_powers(&mut self, p: PowersRead) {
         self.local.powers = Some(p);
@@ -1200,6 +1212,27 @@ mod tests {
         }
         assert!(rules.take_outs().is_empty());
         assert_eq!((c.me(), c.linked(), c.coop_run(), c.switches()), before);
+    }
+
+    /// A solo run turns a host away too, so nobody links into it on either
+    /// side. The menu links again.
+    #[test]
+    fn a_solo_run_turns_away_a_host_too() {
+        let t = Instant::now();
+        let why = ndml_net::endpoint::RefuseReason::RunInProgress;
+        let mut c = Core::new(Duration::from_millis(250));
+        let _ = c.run_frame(&frame(1, false, true), t, 0);
+        assert!(c.in_run() && !c.coop_run());
+        let host = || Event::Connected {
+            peer: HOST,
+            addr: addr(),
+        };
+        let outs = c.handle(host(), t, 0);
+        assert!(!c.linked(), "not linked into the solo run");
+        assert!(outs.contains(&Out::Refuse(HOST, why)), "{outs:?}");
+        let _ = c.menu_frame();
+        let _ = c.handle(host(), t, 0);
+        assert!(c.linked(), "the menu links");
     }
 
     #[test]
@@ -1904,6 +1937,31 @@ mod tests {
         f.stamp = Some(2000.0);
         c.run_frame(&f, t, 0);
         assert_eq!(c.gate_phase(), GatePhase::Idle, "restart: back to the gate");
+    }
+
+    /// A run's first frame is told once for each run: a new controller,
+    /// another start stamp, or a run after the menus.
+    #[test]
+    fn a_runs_first_frame_is_told_once() {
+        let t = Instant::now();
+        let mut c = Core::new(Duration::from_millis(250));
+        assert!(!c.run_first_frame(), "no run yet");
+        c.run_frame(&frame(1, false, true), t, 0);
+        assert!(c.run_first_frame());
+        c.run_frame(&frame(1, true, false), t, 0);
+        assert!(!c.run_first_frame());
+        let mut f = frame(1, true, false);
+        f.stamp = Some(2000.0);
+        c.run_frame(&f, t, 0);
+        assert!(c.run_first_frame(), "another start stamp");
+        c.run_frame(&f, t, 0);
+        assert!(!c.run_first_frame());
+        c.run_frame(&frame(2, true, false), t, 0);
+        assert!(c.run_first_frame(), "another controller");
+        c.menu_frame();
+        assert!(!c.run_first_frame(), "the menus");
+        c.run_frame(&frame(2, true, false), t, 0);
+        assert!(c.run_first_frame(), "the same controller after the menus");
     }
 
     /// Draft's opening screen kept at the gate is asked once at its own run's

@@ -36,9 +36,9 @@
 )]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use ndml_net::msg::{NetId, StateValue};
-use ndml_sdk::abi::OBJECT_REF_TAG;
 use ndml_sdk::abi::kind;
 use ndml_sdk::{Arg, Builtin, Call, Held, Instance, ModContext, Value};
 
@@ -49,7 +49,8 @@ pub const MAX_LEN: usize = 256;
 /// `alarm[0..ALARMS]`.
 pub const ALARMS: u8 = 12;
 
-/// Built-in instance variables transferred (index = wire index).
+/// Built-in instance variables transferred (index = wire index). The
+/// indices past these carry the world's marks ([`super::marks`]).
 pub const BUILTINS: &[&str] = &[
     "sprite_index",
     "mask_index",
@@ -86,50 +87,6 @@ const REF_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 /// method bound to an instance not here is rebuilt on it, so it does nothing
 /// (`build`).
 pub const NOOP_SCRIPT: &str = "enumBodyTypes";
-
-/// Pseudo built-in index on the wire (never in [`BUILTINS`]): how the host's
-/// instance was born, in a first state. [`ORIGIN_COPY`]: by `instance_copy`,
-/// so the copy's set-up step must not run again.
-pub const ORIGIN_BUILTIN: u8 = 255;
-/// [`ORIGIN_BUILTIN`]: made by `instance_copy`.
-pub const ORIGIN_COPY: i32 = 1;
-/// Pseudo built-in index on the wire (never in [`BUILTINS`]): the instance
-/// that made this one when that is not an enemy but is replicated as a
-/// dependency (the Star Eater's controller). Only in a first state; the
-/// receiver makes the maker first and writes nothing.
-pub const MAKER_BUILTIN: u8 = 254;
-
-/// Pseudo built-in index on the wire: the host's instance's age (frames since
-/// first seen) when a repair was read; the receiver applies the repair when
-/// its copy is that old. Only in repairs.
-pub const AGE_BUILTIN: u8 = 253;
-
-/// Pseudo built-in index on the wire: another instance ran this one's user
-/// event 1 before its first state (a cargo engine on each car, which makes
-/// the car's trails); the receiver runs the copy's user event 1 after set-up.
-pub const MAKER_EVENT_BUILTIN: u8 = 252;
-
-/// Whether a first state says another instance ran the host's instance's
-/// user event 1 before it ([`MAKER_EVENT_BUILTIN`]).
-#[must_use]
-pub fn maker_ran_event1(c: &Captured) -> bool {
-    c.builtins.iter().any(|(i, _)| *i == MAKER_EVENT_BUILTIN)
-}
-
-/// The age a repair was read at ([`AGE_BUILTIN`]), if it says.
-#[must_use]
-pub fn stamped_age(c: &Captured) -> Option<u64> {
-    c.builtins.iter().find_map(|(i, v)| {
-        if *i != AGE_BUILTIN {
-            return None;
-        }
-        match v.clone().expanded() {
-            StateValue::Real(n) if n >= 0.0 => Some(n as u64),
-            StateValue::Int(n) => u64::try_from(n).ok(),
-            _ => None,
-        }
-    })
-}
 
 /// How many variables instance `id` holds (`variable_instance_names_count`);
 /// `None` if the game lacks the builtin or the call fails. Variables are
@@ -208,16 +165,6 @@ pub fn is_game_handle_var(name: &str) -> bool {
     GAME_HANDLE_VARS.binary_search(&name).is_ok()
 }
 
-/// Whether a first state says the host's instance was made by
-/// `instance_copy` ([`ORIGIN_BUILTIN`]).
-#[must_use]
-pub fn born_by_copy(c: &Captured) -> bool {
-    c.builtins.iter().any(|(i, v)| {
-        *i == ORIGIN_BUILTIN
-            && matches!(v.clone().expanded(), StateValue::Real(n) if (n - f64::from(ORIGIN_COPY)).abs() < 0.5)
-    })
-}
-
 /// The reflection builtins (resolved by name at init).
 #[derive(Debug, Clone, Copy)]
 pub struct Reflect {
@@ -228,6 +175,8 @@ pub struct Reflect {
     array_get: Builtin,
     array_create: Builtin,
     array_set: Builtin,
+    /// Optional: without it arrays are built an element a call.
+    array_push: Option<Builtin>,
     is_method: Builtin,
     method_get_index: Builtin,
     method_get_self: Builtin,
@@ -239,6 +188,8 @@ pub struct Reflect {
     exists: Builtin,
     instance_find: Builtin,
     instance_number: Builtin,
+    /// For `glue::object_here`: a singleton's object from the sender.
+    object_exists: Builtin,
     alarm_get: Builtin,
     alarm_set: Builtin,
     asset_get_index: Builtin,
@@ -260,6 +211,7 @@ impl Reflect {
             array_get: b("array_get")?,
             array_create: b("array_create")?,
             array_set: b("array_set")?,
+            array_push: b("array_push"),
             is_method: b("is_method")?,
             method_get_index: b("method_get_index")?,
             method_get_self: b("method_get_self")?,
@@ -271,6 +223,7 @@ impl Reflect {
             exists: b("instance_exists")?,
             instance_find: b("instance_find")?,
             instance_number: b("instance_number")?,
+            object_exists: b("object_exists")?,
             alarm_get: b("alarm_get")?,
             alarm_set: b("alarm_set")?,
             asset_get_index: b("asset_get_index")?,
@@ -340,10 +293,7 @@ pub fn singletons_not_shared(
     ) -> u32 {
         match v {
             StateValue::Singleton(o) => {
-                let Ok(found) = call.call_builtin(
-                    r.instance_find,
-                    &[Value::object(u32::from(*o)), Value::Real(0.0)],
-                ) else {
+                let Some(found) = singleton(call, r, *o) else {
                     return 0;
                 };
                 let mut key = None;
@@ -362,20 +312,25 @@ pub fn singletons_not_shared(
     vars.iter_mut().map(|(_, v)| one(call, r, v, shared)).sum()
 }
 
+/// Receiver: this game's first instance of a singleton's object `obj` (or
+/// `noone`). `None` when the lookup fails or `obj` is not an object here.
+fn singleton(call: &Call<'_>, r: &Reflect, obj: u16) -> Option<Value> {
+    let obj = u32::from(obj);
+    if !super::glue::object_here(call, Some(r.object_exists), obj) {
+        return None;
+    }
+    call.call_builtin(r.instance_find, &[Value::object(obj), Value::Real(0.0)])
+        .ok()
+}
+
 fn arg<'a>(v: &Value) -> Arg<'_, 'a> {
     Arg::Value(v)
 }
 
-/// Whether `v` names an instance (a ref that is not an object or another
-/// asset the game knows, or a number in the instance id range) that exists.
+/// Whether `v` is a reference ([`super::classify::is_instance`]) to a live
+/// instance.
 fn instance_of(call: &Call<'_>, r: &Reflect, v: &Value) -> bool {
-    let candidate = match v {
-        Value::Ref(p) => *p & 0xFFFF_FFFF_0000_0000 != OBJECT_REF_TAG,
-        Value::Real(n) => *n >= 100_000.0 && n.fract() == 0.0,
-        Value::Int(n) => *n >= 100_000,
-        _ => false,
-    };
-    candidate
+    super::classify::is_instance(v)
         && call
             .call_builtin(r.exists, std::slice::from_ref(v))
             .ok()
@@ -744,24 +699,47 @@ fn convert(
             members.sort_by(|a, b| a.0.cmp(&b.0));
             StateValue::Struct(members)
         }
-        _ => {
-            let v = held.value();
-            if instance_of(call, r, &v) {
-                return instance_value(call, r, &v, net_of, stats);
-            }
-            // An instance ref to an inactive instance (deactivated by a
-            // freeze, or gone) names nothing, or another instance, here.
-            if let Value::Ref(p) = v
-                && is_instance_ref(p)
-            {
-                return StateValue::Unresolved(0);
-            }
-            match plain(&v) {
-                Some(s) => s,
-                None => StateValue::Unsupported(k as u8),
-            }
-        }
+        _ => convert_plain(call, r, &held.value(), k, net_of, stats),
     }
+}
+
+/// A value that is not an array, a struct or a method (`k`: its runner
+/// kind) as a state value.
+fn convert_plain(
+    call: &Call<'_>,
+    r: &Reflect,
+    v: &Value,
+    k: u32,
+    net_of: NetOf<'_>,
+    stats: &mut Stats,
+) -> StateValue {
+    if instance_of(call, r, v) {
+        return instance_value(call, r, v, net_of, stats);
+    }
+    // An instance ref to an inactive instance (deactivated by a freeze, or
+    // gone) names nothing, or another instance, here.
+    if let Value::Ref(p) = v
+        && is_instance_ref(*p)
+    {
+        return StateValue::Unresolved(0);
+    }
+    match plain(v) {
+        Some(s) => s,
+        None => StateValue::Unsupported(k as u8),
+    }
+}
+
+/// A variable's slot value as the state value [`read_var`] gives, without a
+/// game call. `None` for an array, a struct or a method.
+pub fn plain_var(
+    call: &Call<'_>,
+    r: &Reflect,
+    v: &Value,
+    net_of: NetOf<'_>,
+    stats: &mut Stats,
+) -> Option<StateValue> {
+    // The kind is asked only of a value `plain` does not know: `Other`.
+    (!matches!(v, Value::Other { .. })).then(|| convert_plain(call, r, v, 0, net_of, stats))
 }
 
 /// An instance reference: its net id, the only instance of its object, or
@@ -810,6 +788,57 @@ impl<'c> Built<'c> {
 
 const NOONE: f64 = -4.0;
 
+/// Elements given to one `array_push` call.
+const PUSH_ELEMENTS: usize = 15;
+
+/// Whether arrays are built with `array_push`: 0 not tried yet, 1 yes, 2 no.
+static PUSHES: AtomicU8 = AtomicU8::new(0);
+
+/// `array_push`, when it builds arrays here, tried once on [1, 2, 3]. An
+/// array of n elements then takes 2 + n / 15 game calls instead of 1 + n.
+fn push_builtin(call: &Call<'_>, r: &Reflect) -> Option<Builtin> {
+    let push = r.array_push?;
+    match PUSHES.load(Ordering::Relaxed) {
+        1 => Some(push),
+        2 => None,
+        _ => {
+            let ok = push_works(call, r, push);
+            PUSHES.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            if !ok {
+                log::warn!(
+                    "co-op state: array_push does not build arrays in this game; they are built an element a call"
+                );
+            }
+            ok.then_some(push)
+        }
+    }
+}
+
+/// Whether `array_push` appends its values in order to the array it is given.
+fn push_works(call: &Call<'_>, r: &Reflect, push: Builtin) -> bool {
+    if !matches!(call.builtin_available(push), Ok(true)) {
+        return false;
+    }
+    let Ok(arr) = call.call_builtin_held(r.array_create, &[arg(&Value::Real(0.0))]) else {
+        return false;
+    };
+    let vals = [Value::Real(1.0), Value::Real(2.0), Value::Real(3.0)];
+    let mut args = vec![Arg::Held(&arr)];
+    args.extend(vals.iter().map(arg));
+    if call.call_builtin_held(push, &args).is_err() {
+        return false;
+    }
+    let number = |b: Builtin, args: &[Arg<'_, '_>]| {
+        call.call_builtin_held(b, args)
+            .ok()
+            .and_then(|h| h.value().as_f64())
+    };
+    number(r.array_length, &[Arg::Held(&arr)]) == Some(3.0)
+        && vals.iter().zip([0.0, 1.0, 2.0]).all(|(v, i)| {
+            number(r.array_get, &[Arg::Held(&arr), arg(&Value::Real(i))]) == v.as_f64()
+        })
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "lengths and indices of a received array, far below 2^53"
@@ -845,14 +874,31 @@ fn build<'c>(
                 Built::Plain(Value::Real(NOONE))
             }
         }
-        StateValue::Singleton(obj) => Built::Plain(
-            call.call_builtin(
-                r.instance_find,
-                &[Value::object(u32::from(*obj)), Value::Real(0.0)],
-            )
-            .unwrap_or(Value::Real(NOONE)),
-        ),
+        StateValue::Singleton(obj) => {
+            Built::Plain(singleton(call, r, *obj).unwrap_or(Value::Real(NOONE)))
+        }
         StateValue::Array(items) => {
+            if let Some(push) = push_builtin(call, r) {
+                let arr = call
+                    .call_builtin_held(r.array_create, &[arg(&Value::Real(0.0))])
+                    .ok()?;
+                for chunk in items.chunks(PUSH_ELEMENTS) {
+                    // An element not built is 0, as `array_create` leaves it.
+                    let built: Vec<Built<'c>> = chunk
+                        .iter()
+                        .map(|it| {
+                            build(call, r, it, id_of, var, stats)
+                                .unwrap_or(Built::Plain(Value::Real(0.0)))
+                        })
+                        .collect();
+                    let mut args = Vec::with_capacity(built.len() + 1);
+                    args.push(Arg::Held(&arr));
+                    args.extend(built.iter().map(Built::arg));
+                    // A failed push would leave the array short: not written.
+                    call.call_builtin_held(push, &args).ok()?;
+                }
+                return Some(Built::Held(arr));
+            }
             let n = Value::Real(items.len() as f64);
             let arr = call.call_builtin_held(r.array_create, &[arg(&n)]).ok()?;
             for (i, it) in items.iter().enumerate() {
@@ -1261,6 +1307,40 @@ pub fn changed(old: &Captured, new: &Captured) -> Captured {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndml_sdk::abi::OBJECT_REF_TAG;
+
+    /// [`BUILTINS`] is indexed by wire index, so it only grows at the end.
+    #[test]
+    fn builtins_keep_their_wire_order() {
+        const PINNED: [&str; 25] = [
+            "sprite_index",
+            "mask_index",
+            "image_index",
+            "image_speed",
+            "image_xscale",
+            "image_yscale",
+            "image_angle",
+            "image_alpha",
+            "image_blend",
+            "x",
+            "y",
+            "xstart",
+            "ystart",
+            "xprevious",
+            "yprevious",
+            "hspeed",
+            "vspeed",
+            "speed",
+            "direction",
+            "friction",
+            "gravity",
+            "gravity_direction",
+            "depth",
+            "visible",
+            "solid",
+        ];
+        assert_eq!(&BUILTINS[..PINNED.len()], &PINNED[..]);
+    }
 
     #[test]
     fn a_layer_is_each_games_own_an_asset_or_instance_is_not() {
@@ -1336,24 +1416,11 @@ mod tests {
     }
 
     #[test]
-    fn instance_refs_and_origin() {
+    fn instance_refs() {
         // The Ceratotitan (id 128000) as its pincers' `leader`.
         assert!(is_instance_ref(0x0400_0001_0001_f400));
         assert!(!is_instance_ref(OBJECT_REF_TAG | 0x25b));
         assert!(!is_instance_ref(0x0100_0005_0001_909b)); // a function
-        let mut c = Captured::default();
-        assert!(!born_by_copy(&c));
-        c.builtins.push((0, StateValue::Real(3.0)));
-        assert!(!born_by_copy(&c));
-        c.builtins
-            .push((ORIGIN_BUILTIN, StateValue::Whole(ORIGIN_COPY)));
-        assert!(born_by_copy(&c));
-        assert!(BUILTINS.get(usize::from(ORIGIN_BUILTIN)).is_none());
-        assert!(BUILTINS.get(usize::from(MAKER_BUILTIN)).is_none());
-        assert!(BUILTINS.get(usize::from(MAKER_EVENT_BUILTIN)).is_none());
-        assert!(!maker_ran_event1(&c));
-        c.builtins.push((MAKER_EVENT_BUILTIN, StateValue::Whole(1)));
-        assert!(maker_ran_event1(&c));
     }
 
     #[test]

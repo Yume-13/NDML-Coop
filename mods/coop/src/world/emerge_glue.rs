@@ -58,7 +58,7 @@ impl WorldHooks {
         if root.is_some() {
             let mut missing = 0;
             for obj in 0..4096u32 {
-                match self.class_of(call, obj, true) {
+                match self.class_of(call, obj) {
                     None => {
                         missing += 1;
                         if missing >= 64 {

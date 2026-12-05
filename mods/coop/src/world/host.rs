@@ -39,6 +39,8 @@ use ndml_net::msg::{
 };
 use ndml_sdk::Value;
 
+use crate::ids::InstKey;
+
 use super::target::{self, Hold, Player};
 
 /// Snapshots go out every this many frames (30 Hz at 60 fps).
@@ -211,6 +213,12 @@ impl HostWorld {
     #[must_use]
     pub fn is_tracked(&self, key: usize) -> bool {
         self.by_key.contains_key(&key)
+    }
+
+    /// Whether the instance `inst` is the enemy tracked at its address.
+    #[must_use]
+    pub fn is_tracked_instance(&self, inst: InstKey) -> bool {
+        self.tracked(inst).is_some()
     }
 
     /// The instance id of a tracked enemy.
@@ -452,14 +460,32 @@ impl HostWorld {
             .collect()
     }
 
-    /// The game destroys the enemy at `key` with its Destroy event (the
-    /// builtin `instance_destroy`, event on): unless it dies (`Killed`), its
-    /// despawn is `Destroyed`. True when `key` is a tracked enemy.
-    pub fn destroying(&mut self, key: usize) -> bool {
-        let Some(&id) = self.by_key.get(&key) else {
+    /// The net id of the tracked enemy at `inst`'s address, when it is that
+    /// instance and not another one at the same address.
+    fn tracked(&self, inst: InstKey) -> Option<NetId> {
+        let net = *self.by_key.get(&inst.addr)?;
+        let e = self.enemies.get(&net)?;
+        (crate::ids::id_number(&e.id) == Some(inst.stamp)).then_some(net)
+    }
+
+    /// The instance `inst` runs its Destroy event: unless it dies (`Killed`),
+    /// its despawn is `Destroyed`. True when it is the tracked enemy.
+    pub fn destroying_instance(&mut self, inst: InstKey) -> bool {
+        let Some(id) = self.tracked(inst) else {
             return false;
         };
         self.destroyed.insert(id);
+        true
+    }
+
+    /// `checkDestroy*` destroyed the instance `inst`: its kill now. True when
+    /// it is the tracked enemy.
+    pub fn killed_instance(&mut self, inst: InstKey) -> bool {
+        let Some(id) = self.tracked(inst) else {
+            return false;
+        };
+        let by = self.enemies.get(&id).and_then(|e| e.last_damager);
+        self.remove(id, DespawnCause::Killed { by });
         true
     }
 
@@ -990,9 +1016,13 @@ mod tests {
         let b = h.add(2, sight(0x127, 0.0));
         let c = h.add(3, sight(0x127, 0.0));
         h.take_messages(0);
-        assert!(h.destroying(1));
-        assert!(h.destroying(2));
-        assert!(!h.destroying(9), "not tracked");
+        let inst = |addr| InstKey {
+            addr,
+            stamp: 100_000,
+        };
+        assert!(h.destroying_instance(inst(1)));
+        assert!(h.destroying_instance(inst(2)));
+        assert!(!h.destroying_instance(inst(9)), "not tracked");
         assert!(h.killed(2), "a kill stays a kill");
         h.gone(&[a, c]);
         let causes: Vec<_> = h
@@ -1010,6 +1040,58 @@ mod tests {
                 (a, DespawnCause::Destroyed),
                 (c, DespawnCause::Removed),
             ]
+        );
+    }
+
+    /// `n` enemies ticking for 30 frames after their spawns went: the
+    /// snapshots' bytes and messages, and the other messages.
+    fn steady_traffic(n: u16) -> (usize, usize, usize) {
+        let mut h = HostWorld::default();
+        h.begin_frame(players());
+        let ids: Vec<NetId> = (0..n)
+            .map(|i| h.add(usize::from(i) + 1, sight(0x2e3, f32::from(i) * 10.0)))
+            .collect();
+        let _ = h.take_messages(0);
+        let (mut bytes, mut snaps, mut other) = (0, 0, 0);
+        for t in 1..=30u16 {
+            for (i, id) in (0u16..).zip(&ids) {
+                h.tick(*id, read(f32::from(i) * 10.0 + f32::from(t), 60.0));
+            }
+            h.begin_frame(players());
+            for m in h.take_messages(u32::from(t) * 16) {
+                if matches!(m, Message::EnemySnapshotFine(_)) {
+                    bytes += m.encode().map_or(usize::MAX / 2, |b| b.len());
+                    snaps += 1;
+                } else {
+                    other += 1;
+                }
+            }
+        }
+        (bytes, snaps, other)
+    }
+
+    /// The host's steady traffic grows in proportion to its enemies: ten
+    /// times the enemies send ten times the bytes, each enemy in its 12 bytes.
+    #[test]
+    fn the_hosts_snapshot_traffic_grows_with_its_enemies_no_faster() {
+        let (b30, s30, o30) = steady_traffic(30);
+        let (b300, s300, o300) = steady_traffic(300);
+        let snapshots = 30 / usize::try_from(SNAPSHOT_EVERY).unwrap_or(1);
+        let per_part = ndml_net::msg::ENEMIES_PER_PART;
+        assert_eq!(s30, snapshots * 30usize.div_ceil(per_part));
+        assert_eq!(s300, snapshots * 300usize.div_ceil(per_part));
+        assert_eq!((o30, o300), (0, 0), "no other message in a steady frame");
+        // Ten times the bytes within 5 %: 9.5 to 10.5 times.
+        assert!(
+            19 * b30 <= 2 * b300 && 2 * b300 <= 21 * b30,
+            "{b30} and {b300} bytes"
+        );
+        // An enemy's 12 bytes and at most a quarter byte of the part's own.
+        let fine = ndml_net::msg::FINE_STATE_BYTES;
+        assert!(
+            4 * b300 <= (4 * fine + 1) * 300 * snapshots,
+            "{b300} bytes for {} enemies sent",
+            300 * snapshots
         );
     }
 
@@ -1049,6 +1131,83 @@ mod tests {
         // The new one's own Destroy and removal later: its own cause.
         h.gone(&[b]);
         assert_eq!(despawns(&mut h), vec![(b, DespawnCause::Removed)]);
+    }
+
+    /// A killed enemy's Destroy record marks no newer enemy at its address.
+    #[test]
+    fn a_killed_enemys_destroy_record_marks_no_newer_enemy_at_its_address() {
+        let mut h = HostWorld::default();
+        h.begin_frame(players());
+        let a = h.add(1, sight(0x127, 0.0));
+        h.take_messages(0);
+        let record = InstKey {
+            addr: 1,
+            stamp: 100_000,
+        };
+        assert!(h.killed(1));
+        let b = h.add(1, sight(0x127, 5.0));
+        assert_eq!(
+            despawns(&mut h),
+            vec![(a, DespawnCause::Killed { by: None })]
+        );
+        assert!(!h.destroying_instance(record), "not the newcomer's");
+        h.gone(&[b]);
+        assert_eq!(despawns(&mut h), vec![(b, DespawnCause::Removed)]);
+        // Its own record marks it.
+        let c = h.add(1, sight(0x127, 7.0));
+        h.take_messages(0);
+        assert!(h.destroying_instance(InstKey {
+            addr: 1,
+            stamp: 100_007
+        }));
+        h.gone(&[c]);
+        assert_eq!(despawns(&mut h), vec![(c, DespawnCause::Destroyed)]);
+    }
+
+    /// An instance destroyed at the address of an enemy removed silently in
+    /// the same frame does not make that enemy's removal a Destroy.
+    #[test]
+    fn a_silent_removal_is_no_destroy_of_the_next_instance_at_its_address() {
+        let mut h = HostWorld::default();
+        h.begin_frame(players());
+        let a = h.add(1, sight(0x127, 0.0));
+        h.take_messages(0);
+        // A bullet born at 1 after the silent removal, destroyed with its
+        // event: its own id, not the enemy's.
+        let bullet = InstKey {
+            addr: 1,
+            stamp: 100_050,
+        };
+        assert!(
+            !h.destroying_instance(bullet),
+            "the bullet is not the enemy"
+        );
+        // The run step finds the enemy gone, with no Destroy event of its own.
+        h.gone_with(&[a]);
+        assert_eq!(despawns(&mut h), vec![(a, DespawnCause::Removed)]);
+    }
+
+    /// A kill belongs to the dying instance, not to the enemy at its address.
+    #[test]
+    fn a_kill_is_the_dying_instances_not_its_address() {
+        let mut h = HostWorld::default();
+        h.begin_frame(players());
+        let a = h.add(1, sight(0x127, 0.0));
+        h.take_messages(0);
+        let newer = InstKey {
+            addr: 1,
+            stamp: 100_005,
+        };
+        assert!(!h.killed_instance(newer));
+        assert!(despawns(&mut h).is_empty());
+        assert!(h.killed_instance(InstKey {
+            addr: 1,
+            stamp: 100_000
+        }));
+        assert_eq!(
+            despawns(&mut h),
+            vec![(a, DespawnCause::Killed { by: None })]
+        );
     }
 
     /// An address answers for a net id only for the instance tracked there,
@@ -1112,7 +1271,10 @@ mod tests {
         h.tick(ids[4], read(0.0, 40.0));
         h.take_messages(0);
         for k in [1, 3, 5, 6] {
-            assert!(h.destroying(k));
+            assert!(h.destroying_instance(InstKey {
+                addr: k,
+                stamp: 100_000
+            }));
         }
         h.gone_with(&ids);
         let causes: Vec<_> = h

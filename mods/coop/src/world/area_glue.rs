@@ -34,7 +34,7 @@
 
 use std::sync::OnceLock;
 
-use ndml_net::msg::{AreaState, Message, PeerId};
+use ndml_net::msg::{Message, PeerId};
 use ndml_sdk::{Builtin, Call, ModContext, Script, Value, Variable};
 
 use super::names::builtin_var as bv;
@@ -59,6 +59,8 @@ struct Objects {
     turret: Option<u32>,
     powers: u32,
     sanctuary: Option<u32>,
+    /// `oPlayerAttack`: the partners' avatars and the mirror's proxies.
+    avatar: Option<u32>,
 }
 
 /// Per-session state.
@@ -128,6 +130,7 @@ impl WorldHooks {
                 turret: asset("oConstructTurret"),
                 powers,
                 sanctuary: asset("oSanctuaryController"),
+                avatar: asset(super::names::object::PLAYER_ATTACK),
             }),
             _ => None,
         };
@@ -141,7 +144,8 @@ impl WorldHooks {
     }
 
     /// Before `applyTemporal`: where the caller is (joining side; the host
-    /// too with shared enemy shots on).
+    /// too with shared enemy shots on). The mod's own calls round a partner's
+    /// avatar are left out ([`area::temporal_call`]).
     fn area_seen(&self, call: &mut Call<'_>) {
         if self.role() != ROLE_CLIENT && !(self.role() == ROLE_HOST && self.shots_on()) {
             return;
@@ -156,15 +160,13 @@ impl WorldHooks {
             .ok()
             .as_ref()
             .and_then(object_index);
+        let Some(seen) = area::temporal_call(x, y, obj, o.player, o.turret, o.avatar) else {
+            return;
+        };
         let mut st = self.lock();
         // A bound on a frame's calls (the ship and its riders).
         if st.area.seen.len() < 256 {
-            st.area.seen.push(Seen::temporal(
-                x,
-                y,
-                obj == Some(o.player),
-                obj.is_some() && obj == o.turret,
-            ));
+            st.area.seen.push(seen);
         }
     }
 
@@ -282,13 +284,7 @@ impl WorldHooks {
         let due = self.lock().area.send.due(values, centers, frame);
         let mut out = Vec::new();
         if let Some((values, centers)) = due {
-            out.push(Message::AreaState(AreaState {
-                peer: me,
-                time_ms: now_ms,
-                names: area::names_hash(),
-                values,
-                centers,
-            }));
+            out = area::messages(me, now_ms, &values, &centers);
         }
         out
     }

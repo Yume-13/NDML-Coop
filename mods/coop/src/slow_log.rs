@@ -240,6 +240,15 @@ impl SlowLog {
         self.timing
     }
 
+    /// Starts a run with nothing of the last run kept but the hook timing
+    /// switch.
+    pub fn run_start(&mut self) {
+        *self = Self {
+            hooks_timed: self.hooks_timed,
+            ..Self::default()
+        };
+    }
+
     /// The window starts again (not running play): the stretch stays.
     fn restart_window(&mut self) {
         self.last_frame = None;
@@ -741,6 +750,28 @@ mod tests {
             ),
             "{kinds:?}"
         );
+    }
+
+    /// A slow stretch open at a run's end does not count into the next run.
+    #[test]
+    fn a_run_starts_with_no_stretch_of_the_last() {
+        let mut r = Feed::new();
+        r.run(30.0, 60.0, true, 1.0);
+        r.run(20.0, 20.0, true, 1.0);
+        let kinds: Vec<_> = r.lines.iter().map(|(_, d)| d.kind).collect();
+        assert!(matches!(kinds[..], [Kind::Slow]), "{kinds:?}");
+        // The run's end screen, then the next run.
+        r.run(5.0, 60.0, false, 1.0);
+        r.log.hooks_timed = true;
+        r.log.run_start();
+        let fresh = SlowLog {
+            hooks_timed: true,
+            ..SlowLog::default()
+        };
+        assert_eq!(format!("{:?}", r.log), format!("{fresh:?}"));
+        assert!(!r.log.timing(), "the switch goes off at the next frame");
+        r.run(60.0, 60.0, true, 1.0);
+        assert_eq!(r.lines.len(), 1, "{:?}", r.lines);
     }
 
     #[test]

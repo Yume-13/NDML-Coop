@@ -34,6 +34,7 @@
 use std::collections::HashMap;
 
 use super::cause::Ctx;
+use super::nest::Nest;
 
 /// Changes below this are float noise.
 const EPS: f64 = 1e-3;
@@ -163,18 +164,26 @@ impl Kinds {
     }
 }
 
-#[derive(Debug, Default)]
-struct Frame {
-    /// Per copy: the whole change nested brackets made (every context).
-    nested: HashMap<usize, Vals>,
-    /// Per copy: the mod's own writes inside this bracket.
-    own: HashMap<usize, Vals>,
+/// What was done to a copy inside a bracket.
+#[derive(Debug, Clone, Copy, Default)]
+struct Inside {
+    /// The whole change nested brackets made (every context).
+    nested: Vals,
+    /// The mod's own writes.
+    own: Vals,
+}
+
+impl std::ops::AddAssign for Inside {
+    fn add_assign(&mut self, o: Self) {
+        add_to(&mut self.nested, &o.nested);
+        add_to(&mut self.own, &o.own);
+    }
 }
 
 /// See the module docs.
 #[derive(Debug, Default)]
 pub struct StatusCauses {
-    stack: Vec<Frame>,
+    nest: Nest<usize, Inside>,
     /// Per copy: counted changes since its last tick.
     pending: HashMap<usize, Change>,
     /// Counted (by source) and host-owned changes.
@@ -200,27 +209,32 @@ fn add_to(acc: &mut Vals, d: &Vals) {
 impl StatusCauses {
     /// A new game frame (no bracket is open between frames).
     pub fn begin_frame(&mut self) {
-        self.stack.clear();
+        self.nest.clear();
     }
 
     /// A bracketed call begins.
     pub fn enter(&mut self) {
-        self.stack.push(Frame::default());
+        self.nest.enter();
     }
 
     /// Whether a bracket is open.
     #[must_use]
     pub fn open(&self) -> bool {
-        !self.stack.is_empty()
+        self.nest.open()
     }
 
     /// The mod wrote `delta` to variable `var` of copy `key`.
     pub fn own_write(&mut self, key: usize, var: usize, delta: f64) {
-        if let Some(top) = self.stack.last_mut()
-            && var < 8
-            && delta.abs() > EPS
-        {
-            top.own.entry(key).or_insert([0.0; 8])[var] += delta;
+        if var < 8 && delta.abs() > EPS {
+            let mut own = [0.0; 8];
+            own[var] = delta;
+            self.nest.add(
+                key,
+                Inside {
+                    nested: [0.0; 8],
+                    own,
+                },
+            );
         }
     }
 
@@ -233,16 +247,14 @@ impl StatusCauses {
         before: &HashMap<usize, Vals>,
         after: &HashMap<usize, Vals>,
     ) {
-        let child = self.stack.pop().unwrap_or_default();
-        let mut up: Vec<(usize, Vals, Vals)> = Vec::new();
+        let child = self.nest.leave(|k| before.contains_key(&k));
         for (&key, b) in before {
             let Some(a) = after.get(&key) else { continue };
             if !(a.iter().all(|v| v.is_finite()) && b.iter().all(|v| v.is_finite())) {
                 continue;
             }
             let total = sub(a, b);
-            let own = child.own.get(&key).copied().unwrap_or([0.0; 8]);
-            let nested = child.nested.get(&key).copied().unwrap_or([0.0; 8]);
+            let Inside { nested, own } = child.get(&key).copied().unwrap_or_default();
             let mine = sub(&sub(&total, &own), &nested);
             let c = Change::of(&mine);
             if !c.is_empty() {
@@ -254,13 +266,13 @@ impl StatusCauses {
                     self.host.add(&c);
                 }
             }
-            up.push((key, sub(&total, &own), own));
-        }
-        if let Some(parent) = self.stack.last_mut() {
-            for (k, d, own) in up {
-                add_to(parent.nested.entry(k).or_insert([0.0; 8]), &d);
-                add_to(parent.own.entry(k).or_insert([0.0; 8]), &own);
-            }
+            self.nest.add(
+                key,
+                Inside {
+                    nested: sub(&total, &own),
+                    own,
+                },
+            );
         }
     }
 

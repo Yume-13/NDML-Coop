@@ -33,13 +33,16 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use ndml_net::msg::{DamageReport, DespawnCause, Message, NetId, PeerId};
+use ndml_net::msg::{DamageEntry, DamageReport, DespawnCause, Message, NetId, PeerId};
 use ndml_sdk::{Builtin, Call, Instance, ModContext, Script, Value, Variable};
 
 use super::audit::{Audit, Flush};
 use super::cause::{Causes, Ctx};
+use super::scope::{Hulls, Scope};
+use super::sites::{AUDIT_SITES, ELSEWHERE_SITES, STATUS_SITES};
 use super::{ClientDamage, DamageSettings, HOST_STUCK_FRAMES, HostDamage, TickOut, Verdict};
 use crate::game::{info_once, warn_once};
+use crate::ids::{InstKey, id_number};
 
 pub const ROLE_OFF: u8 = 0;
 pub const ROLE_HOST: u8 = 1;
@@ -61,155 +64,6 @@ const SOLID: &str = "oSolid";
 /// How long a destroyed enemy's net id is remembered for the "destroyed a
 /// second time" check (well under the net id wrap).
 const DESTROYED_TWICE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Every game function that writes `hull` where the written instance can be
-/// an enemy (its own instance, a `with` target, `other` in a collision, or an
-/// unresolved id). Each is bracketed.
-pub const AUDIT_SITES: &[&str] = &[
-    "gml_Object_oAsteroid_Collision_oEnemyBeamReflected",
-    "gml_Object_oAsteroid_Collision_oEnemyBlastReflected",
-    "gml_Object_oAsteroid_Collision_oEnemyProjectileReflectedObjectClone",
-    "gml_Object_oBlackHole_Collision_oSolid",
-    "gml_Object_oBlade_Step_2",
-    "gml_Object_oBoltThrowerJawLeft_Destroy_0",
-    "gml_Object_oBoltThrowerJawRight_Destroy_0",
-    "gml_Object_oBoxLarge_Alarm_1",
-    "gml_Object_oBoxSmall_Alarm_1",
-    "gml_Object_oCelestialDrone_Step_0",
-    "gml_Object_oCometShard_Collision_oSolid",
-    "gml_Object_oComet_Collision_oSolid",
-    "gml_Object_oConstructAlly_Alarm_4",
-    "gml_Object_oConstructDrone_Alarm_0",
-    "gml_Object_oConstructMine_Destroy_0",
-    "gml_Object_oConstructorDrone_Alarm_1",
-    "gml_Object_oConstructorDrone_Step_0",
-    "gml_Object_oController_KeyPress_75",
-    "gml_Object_oCosmicEgg_Collision_oSolid",
-    "gml_Object_oCrucibleDrone_Step_2",
-    "gml_Object_oDummy_Other_10",
-    "gml_Object_oDweller_Destroy_0",
-    "gml_Object_oEclipseChasis_Create_0",
-    "gml_Object_oEclipseChasis_Step_0",
-    "gml_Object_oEclipsePanel_Create_0",
-    "gml_Object_oEclipsePanel_Step_0",
-    "gml_Object_oEclipseShield_Create_0",
-    "gml_Object_oEnemyHardShield_Create_0",
-    "gml_Object_oEnemySegmentFin_Step_2",
-    "gml_Object_oEnemySegmentFinger_Step_2",
-    "gml_Object_oEnemySegment_Destroy_0",
-    "gml_Object_oEnemySegment_Step_2",
-    "gml_Object_oEnemySpawner_Alarm_1",
-    "gml_Object_oHammerhead_Alarm_0",
-    "gml_Object_oHostDrone_Step_0",
-    "gml_Object_oHost_Alarm_0",
-    "gml_Object_oJuggernaut_Other_10",
-    "gml_Object_oMegaMine_Alarm_0",
-    "gml_Object_oMegaMine_Collision_oPlayer",
-    "gml_Object_oMegaMine_Collision_oShieldBastion",
-    "gml_Object_oMegaMine_Destroy_0",
-    "gml_Object_oMineEnemySingularity_Alarm_0",
-    "gml_Object_oMineEnemy_Alarm_0",
-    "gml_Object_oMineInterceptor_Alarm_0",
-    "gml_Object_oMineShield_Collision_oProjectileEffect",
-    "gml_Object_oMineShield_Create_0",
-    "gml_Object_oPlayerConstruct_Collision_oEnemyExplosive",
-    "gml_Object_oSENullWave_Collision_oSolid",
-    "gml_Object_oSeraphDrone_Step_0",
-    "gml_Object_oSeraphTeslaMine_Collision_oPlayer",
-    "gml_Object_oSeraphTeslaMine_Collision_oPlayerSegment",
-    "gml_Object_oSeraphTeslaMine_Collision_oShieldBastion",
-    "gml_Object_oSeraphZoneDrone_Step_0",
-    "gml_Object_oSeraph_Alarm_1",
-    "gml_Object_oSeraph_Alarm_4",
-    "gml_Object_oSeraph_Alarm_7",
-    "gml_Object_oSnapperJawLeft_Step_0",
-    "gml_Object_oSnapperJawRight_Step_0",
-    "gml_Object_oSnapperTentacleBase_Step_0",
-    "gml_Object_oSnapperTentacle_Step_0",
-    "gml_Object_oStarEaterController_Alarm_0",
-    "gml_Object_oStarEaterController_Alarm_1",
-    "gml_Object_oStarEaterController_Alarm_2",
-    "gml_Object_oStarEaterController_Alarm_3",
-    "gml_Object_oStarEaterController_Step_0",
-    "gml_Object_oStarEaterSegment_Create_0",
-    "gml_Object_oStarEaterSegment_Step_0",
-    "gml_Object_oStarEater_Create_0",
-    "gml_Object_oStationCore_Step_0",
-    "gml_Object_oStationDrone_Step_0",
-    "gml_Object_oStationNode_Step_0",
-    "gml_Object_oStationWall_Step_0",
-    "gml_Object_oSwordController_Step_1",
-    "gml_Object_oSwordObject_Collision_oEnemyExplosive",
-    "gml_Object_oSwordObject_Collision_oSolid",
-    "gml_Object_oTriangleMine_Alarm_0",
-    "gml_Object_oTriangleMine_Collision_oPlayer",
-    "gml_Object_oTriangleMine_Collision_oShieldBastion",
-    "gml_Object_oVanguardMine_Alarm_0",
-    "gml_Object_oWarbringerBroadside1_Step_2",
-    "gml_Object_oWarbringerBroadside2_Step_2",
-    "gml_Object_oWarbringerChasis_Step_2",
-    "gml_Object_oWarbringerLaser_Step_2",
-    "gml_Object_oWarbringerThruster1_Step_2",
-    "gml_Object_oWarbringerThruster2_Step_2",
-    "gml_Object_oWarbringerWing1_Step_2",
-    "gml_Object_oWarbringerWing2_Step_2",
-    "gml_Object_oWaves_Alarm_1",
-    "gml_Script_allyBehavior",
-    "gml_Script_allyGuardian",
-    "gml_Script_allyWingman",
-    "gml_Script_applyCommanderStats",
-    "gml_Script_applyRarity",
-    "gml_Script_bastionDamageSolid",
-    "gml_Script_buildEnemyPart",
-    "gml_Script_burstHitsSolid",
-    "gml_Script_burstRetaliateHitsSolid",
-    "gml_Script_dartBurn",
-    "gml_Script_degenerations",
-    "gml_Script_destroyConstruct",
-    "gml_Script_droneProjectileHitsSolid",
-    "gml_Script_dronePursuitWavy",
-    "gml_Script_enemyBlastHitsSolid",
-    "gml_Script_enemyBurnHitsSolid",
-    "gml_Script_enemyCreateHardShield",
-    "gml_Script_enemyFireProjectiles",
-    "gml_Script_enemyHealingAura",
-    "gml_Script_enemyInit",
-    "gml_Script_enemyProjectileHitsSolid",
-    "gml_Script_enemyProximityExplode",
-    "gml_Script_enemyReduceDwellerHull",
-    "gml_Script_fullKill@gml_Object_oSwordController_Step_1",
-    "gml_Script_geminiDOTHullConstruct",
-    "gml_Script_haloHitsSolid",
-    "gml_Script_inheritRarity",
-    "gml_Script_playerHitsSolid",
-    "gml_Script_playerSegmentHitsSolid",
-    "gml_Script_projectileHitsSolid",
-    "gml_Script_reduceLeaderHealth",
-    "gml_Script_reflectBeams",
-    "gml_Script_refreshDefenses",
-    "gml_Script_refreshDrones",
-    "gml_Script_refreshSwordStats",
-    "gml_Script_restoreRun_misc",
-    "gml_Script_ricochetShotBlade",
-    "gml_Script_scaleEnemyStats",
-    "gml_Script_scorchingWakeHitsSolid",
-    "gml_Script_segmentLeaderDamage",
-    "gml_Script_setChampion",
-    "gml_Script_setElite",
-    "gml_Script_shootSpecialCases3",
-    "gml_Script_siegeWeaponrySelfDamageConstruct",
-    "gml_Script_siphonHitsSolid",
-    "gml_Script_splinterShotBlade",
-    "gml_Script_starEaterDamage",
-    "gml_Script_swarmConstructDefensive",
-    "gml_Script_terminateCull",
-    "gml_Script_terminateStationOmega",
-    "gml_Script_thermalLanceHitsSolid",
-    "gml_Script_triggerRetribution",
-    "gml_Script_venomStrikeHitsSolid",
-    "gml_Script_vortexChargeHitsSolid",
-    "gml_Script_vortexHitsSolid",
-];
 
 /// How the shared world classifies an instance the audit saw damaged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +89,10 @@ struct State {
     client: ClientDamage,
     host: HostDamage,
     audit: Audit,
+    /// What each bracket site reads round its calls (the joining side).
+    scopes: super::scope::Scopes,
+    /// Whether each object is an `oSolid` (itself or a descendant).
+    solids: HashMap<u32, bool>,
     /// Which local changes to copies are the joining player's.
     causes: Causes,
     me: Option<PeerId>,
@@ -276,6 +134,30 @@ type GoneWatch = (u64, f64, Vec<(u16, f64)>, u32);
 /// A report that took an enemy to 0: (net id, the peer, the hull it left).
 pub type Killer = (NetId, PeerId, f32);
 
+/// Logs that the host refused claim `a` at hull `after`, with the repairs the
+/// honour rule saw.
+fn log_refusal(st: &State, a: &super::Apply, after: f64, object: u16, hull_max: f32) {
+    let window = super::honour_window(st.rtts.get(&a.by).copied());
+    let seen = st.host.repairs_seen(a.net_id, window);
+    log_limited!(
+        log::Level::Info,
+        "damage-claim-refused-hull",
+        "shared damage: claim on {} by {:?} refused at hull {:.4} (object {object}, max {hull_max:.1}); repairs within one round trip ({}): counted {} (+{:.1}) not counted {}",
+        a.net_id,
+        a.by,
+        after,
+        window.map_or_else(|| "no measure".to_owned(), |w| format!("{w} frames")),
+        seen.counted,
+        seen.sum,
+        seen.uncounted
+    );
+}
+
+/// An instance's id as a number: its stamp ([`crate::ids`]).
+fn inst_id(inst: &Instance<'_>) -> Option<i64> {
+    inst.builtin_value("id").ok().as_ref().and_then(id_number)
+}
+
 /// The player-side test of an instance.
 pub type PlayerSideFn = dyn Fn(&Call<'_>, &Instance<'_>) -> bool + Send + Sync;
 
@@ -288,18 +170,27 @@ impl std::fmt::Debug for PlayerSide {
     }
 }
 
-/// Status ticks (burns, corrosion, darts), run in the enemy's own Step.
-///
-/// The whole set: a status tick is a hull writer ([`AUDIT_SITES`]) that the
-/// damaged enemy's own events run on itself between hits. Of the bracketed
-/// scripts called from an object's Step, only `degenerations` (burns and
-/// corrosion) and `dartBurn` (a dart lodged in the enemy) tick a status.
-pub(super) const STATUS_SITES: &[&str] = &["gml_Script_degenerations", "gml_Script_dartBurn"];
+/// A hull writer's state from its before-hook to its after-hook.
+#[derive(Debug)]
+pub enum Around {
+    /// The joining side: the cause rule and the audit.
+    Bracket(Bracket),
+    /// The host: the set-up rule's guarded instances.
+    SetUp(Vec<SetUpRead>),
+}
+
+/// A guarded enemy among a call's own instances: instance, net id and hull as
+/// the call began.
+type SetUpRead = (usize, NetId, f64);
 
 /// A bracket's state from its before-hook to its after-hook.
 #[derive(Debug)]
 pub struct Bracket {
-    before: HashMap<usize, f64>,
+    /// The hulls read as the call began.
+    before: Hulls,
+    /// With the audit, beside a read of the call's own instances: every
+    /// `oSolid`'s hull.
+    witness: Option<HashMap<usize, f64>>,
     /// Copies' status variables (with the status channel on).
     before_fx: HashMap<usize, super::status_cause::Vals>,
     ctx: Ctx,
@@ -318,6 +209,8 @@ pub struct DamageHooks {
     object_name: Option<Builtin>,
     check_destroy: Option<Script>,
     exists: Option<Builtin>,
+    /// `object_is_ancestor`: whether an instance is an `oSolid`.
+    is_ancestor: Option<Builtin>,
     destroy: Option<Builtin>,
     asset: Option<Builtin>,
     /// `oSolid` (`u32::MAX` until resolved).
@@ -327,6 +220,8 @@ pub struct DamageHooks {
     /// Client: copies' Destroy events running now (the world's
     /// `die_like_host`): every hull change is the host's.
     host_deaths: AtomicU32,
+    /// Host: how many set-up guards are open ([`HostDamage::guard`]).
+    set_up_guards: AtomicU32,
     /// Kill effects and the status channel's variables and scripts.
     fx: effects::FxHandles,
 }
@@ -346,11 +241,13 @@ impl DamageHooks {
             object_name: ctx.builtin("object_get_name").ok(),
             check_destroy: ctx.script(CHECK_DESTROY).ok(),
             exists: ctx.builtin("instance_exists").ok(),
+            is_ancestor: ctx.builtin("object_is_ancestor").ok(),
             destroy: ctx.builtin("instance_destroy").ok(),
             asset: ctx.builtin("asset_get_index").ok(),
             solid: AtomicU32::new(u32::MAX),
             player_side: OnceLock::new(),
             host_deaths: AtomicU32::new(0),
+            set_up_guards: AtomicU32::new(0),
             fx: effects::FxHandles::new(ctx),
         }
     }
@@ -387,6 +284,7 @@ impl DamageHooks {
             st.client.clear();
             st.host.clear();
             st.copies.clear();
+            self.sync_set_up(&st);
         }
     }
 
@@ -425,6 +323,75 @@ impl DamageHooks {
             .and_then(|b| call.call_builtin(b, std::slice::from_ref(id)).ok())
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
+    }
+
+    /// Whether `inst` is an `oSolid`, asked of the game once an object.
+    fn is_solid(&self, call: &Call<'_>, inst: &Instance<'_>) -> bool {
+        let (Some(solid), Some(b)) = (self.object(call, &self.solid, SOLID), self.is_ancestor)
+        else {
+            return false;
+        };
+        let Some(o) = inst
+            .builtin_value("object_index")
+            .ok()
+            .as_ref()
+            .and_then(crate::world::classify::object_index)
+        else {
+            return false;
+        };
+        if o == solid {
+            return true;
+        }
+        if let Some(&known) = self.lock().solids.get(&o) {
+            return known;
+        }
+        let is = call
+            .call_builtin(b, &[Value::object(o), Value::object(solid)])
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        self.lock().solids.insert(o, is);
+        is
+    }
+
+    /// The call's own `self` and `other` that are `oSolid`s with a hull
+    /// ([`Scope::Own`]).
+    fn read_own(&self, call: &Call<'_>) -> Hulls {
+        let mut out = [None, None];
+        let Some(hull) = self.hull else {
+            return Hulls::Own(out);
+        };
+        let me = call.instance();
+        let other = call
+            .other()
+            .filter(|o| me.as_ref().map(Instance::key) != Some(o.key()));
+        for (slot, inst) in out.iter_mut().zip([me, other]) {
+            let Some(inst) = inst else { continue };
+            // The hull first: most instances that are not enemies have none.
+            if let Some(h) = inst.get_f64(hull)
+                && self.is_solid(call, &inst)
+            {
+                *slot = Some((inst.key(), h));
+            }
+        }
+        Hulls::Own(out)
+    }
+
+    /// One end's read by `scope`: the hulls and, with `fx`, each copy's status
+    /// variables.
+    fn read(
+        &self,
+        call: &Call<'_>,
+        scope: Scope,
+        fx: bool,
+    ) -> (Hulls, HashMap<usize, super::status_cause::Vals>) {
+        match scope {
+            Scope::Own => (self.read_own(call), HashMap::new()),
+            Scope::All => {
+                let (hulls, vals) = self.sweep(call, fx);
+                (Hulls::All(hulls), vals)
+            }
+        }
     }
 
     /// Hull of every `oSolid` and, with `fx`, each copy's status variables.
@@ -756,6 +723,7 @@ impl DamageHooks {
         let frame = st.frame;
         st.causes.begin_frame(frame);
         st.status_causes.begin_frame();
+        st.audit.begin_frame();
         if !frozen {
             for n in st.client.begin_frame() {
                 log_limited!(
@@ -794,6 +762,28 @@ impl DamageHooks {
         out
     }
 
+    /// A report's entries: to apply now, held back (enemy deactivated), and the
+    /// tracked ids.
+    fn sort_entries(
+        &self,
+        call: &Call<'_>,
+        r: &DamageReport,
+        lookup: &dyn Fn(NetId) -> Option<(Value, f32, u16)>,
+    ) -> (Vec<DamageEntry>, Vec<DamageEntry>, Vec<NetId>) {
+        let (mut now, mut later, mut tracked) = (Vec::new(), Vec::new(), Vec::new());
+        for e in &r.entries {
+            match lookup(e.net_id) {
+                None => now.push(*e),
+                Some((id, _, _)) if self.exists(call, &id) => {
+                    tracked.push(e.net_id);
+                    now.push(*e);
+                }
+                Some(_) => later.push(*e),
+            }
+        }
+        (now, later, tracked)
+    }
+
     /// Apply peers' reports to the real enemies (`lookup`: a net id's
     /// instance id, max hull and object). Returns (killers, net ids to send
     /// again, messages, entries held back for a deactivated enemy).
@@ -809,10 +799,7 @@ impl DamageHooks {
             return (killers, again, out, held);
         }
         for r in reports {
-            let (now, later): (Vec<_>, Vec<_>) =
-                r.entries.iter().copied().partition(|e| {
-                    lookup(e.net_id).is_none_or(|(id, _, _)| self.exists(call, &id))
-                });
+            let (now, later, tracked) = self.sort_entries(call, r, lookup);
             if !later.is_empty() {
                 held.push(DamageReport {
                     by: r.by,
@@ -826,7 +813,8 @@ impl DamageHooks {
                 by: r.by,
                 entries: now,
             };
-            let applies = self.lock().host.on_report(r);
+            // An enemy the world no longer tracks opens no account.
+            let applies = self.lock().host.on_report_of(r, &|n| tracked.contains(&n));
             for a in applies {
                 let target = lookup(a.net_id);
                 let mut read = None;
@@ -848,7 +836,7 @@ impl DamageHooks {
                 let object = target.as_ref().map_or(0, |t| t.2);
                 let honoured = self.write_off(call, &a, target.as_ref(), &mut read);
                 let after = read.map(|r| r.1);
-                {
+                let set_up = {
                     let mut st = self.lock();
                     if DamageSettings::kill_fx_on() {
                         st.kills.claimed(a.net_id, a.claim);
@@ -871,22 +859,9 @@ impl DamageHooks {
                             h.repaired
                         );
                     }
-                    if a.claim > 0 && st.host.judge(&a, after) == Verdict::Refuse {
-                        let window = super::honour_window(st.rtts.get(&a.by).copied());
-                        let seen = st.host.repairs_seen(a.net_id, window);
-                        log_limited!(
-                            log::Level::Info,
-                            "damage-claim-refused-hull",
-                            "shared damage: claim on {} by {:?} refused at hull {:.4} (object {object}, max {hull_max:.1}); repairs within one round trip ({}): counted {} (+{:.1}) not counted {}",
-                            a.net_id,
-                            a.by,
-                            after.unwrap_or(0.0),
-                            window
-                                .map_or_else(|| "no measure".to_owned(), |w| format!("{w} frames")),
-                            seen.counted,
-                            seen.sum,
-                            seen.uncounted
-                        );
+                    let verdict = (a.claim > 0).then(|| st.host.judge(&a, after));
+                    if verdict == Some(Verdict::Refuse) {
+                        log_refusal(&st, &a, after.unwrap_or(0.0), object, hull_max);
                         again.push(a.net_id);
                         out.push(Message::KillRefused {
                             net_id: a.net_id,
@@ -895,10 +870,45 @@ impl DamageHooks {
                             claim: a.claim,
                         });
                     }
+                    after.filter(|_| {
+                        verdict == Some(Verdict::Confirm) && st.host.in_set_up(a.net_id)
+                    })
+                };
+                if let (Some(left), Some((id, _, _))) = (set_up, &target) {
+                    self.guard_set_up(call, a.net_id, id, left);
                 }
             }
         }
         (killers, again, out, held)
+    }
+
+    /// The set-up rule: guards `net_id` (instance `id`), left at `left`, unless
+    /// it is a boss.
+    fn guard_set_up(&self, call: &Call<'_>, net_id: NetId, id: &Value, left: f64) {
+        let mut at = None;
+        let _ = call.with(id, |inst, _| {
+            let boss = self
+                .is_boss
+                .and_then(|v| inst.get_f64(v))
+                .is_some_and(|b| b > 0.5);
+            if !boss && let Some(stamp) = inst_id(&inst) {
+                at = Some(InstKey {
+                    addr: inst.key(),
+                    stamp,
+                });
+            }
+        });
+        if let Some(at) = at {
+            let mut st = self.lock();
+            st.host.guard(net_id, at, left);
+            self.sync_set_up(&st);
+        }
+    }
+
+    /// The hooks' quick test of the set-up rule: how many guards are open.
+    fn sync_set_up(&self, st: &State) {
+        let n = u32::try_from(st.host.guards()).unwrap_or(u32::MAX);
+        self.set_up_guards.store(n, Ordering::Relaxed);
     }
 
     /// A claim short only by what carrying the hull lost, or by no more than
@@ -954,7 +964,9 @@ impl DamageHooks {
             if running {
                 st.kills.frame();
             }
-            st.host.acks(hull_of, running)
+            let acks = st.host.acks(hull_of, running);
+            self.sync_set_up(&st);
+            acks
         };
         out.extend(self.host_status_acks());
         out
@@ -971,7 +983,12 @@ impl DamageHooks {
         if !self.sharing() || self.role() != ROLE_HOST {
             return (Vec::new(), Vec::new());
         }
-        let late = self.lock().host.overdue(hull_of);
+        let late = {
+            let mut st = self.lock();
+            let late = st.host.overdue(hull_of);
+            self.sync_set_up(&st);
+            late
+        };
         let mut again = Vec::new();
         let mut out = Vec::new();
         for (net_id, peer, hull, claim) in late {
@@ -1012,6 +1029,7 @@ impl DamageHooks {
                 st.status_led.forget(*net_id);
             }
         }
+        self.sync_set_up(&st);
     }
 
     /// A host enemy's tick (stuck-at-0 watch; key for the death count).
@@ -1143,14 +1161,79 @@ impl DamageHooks {
         Ctx::Host
     }
 
-    fn bracket_before(&self, call: &Call<'_>, status: bool) -> Option<Bracket> {
-        if self.role() != ROLE_CLIENT {
+    /// Before a hull writer: the joining side's bracket, or on the host the
+    /// set-up rule's read.
+    fn around_before(&self, call: &Call<'_>, src: u16, status: bool) -> Option<Around> {
+        match self.role() {
+            ROLE_CLIENT => Some(Around::Bracket(self.bracket_before(call, src, status))),
+            ROLE_HOST => self.set_up_before(call).map(Around::SetUp),
+            _ => None,
+        }
+    }
+
+    fn around_after(&self, call: &Call<'_>, src: u16, around: Option<Around>) {
+        match around {
+            Some(Around::Bracket(b)) => self.bracket_after(call, src, &b),
+            Some(Around::SetUp(read)) => self.set_up_after(call, &read),
+            None => {}
+        }
+    }
+
+    /// Host: the call's own guarded instances with their hull now (none while
+    /// no guard is open).
+    fn set_up_before(&self, call: &Call<'_>) -> Option<Vec<SetUpRead>> {
+        if self.set_up_guards.load(Ordering::Relaxed) == 0 {
             return None;
         }
+        let hv = self.hull?;
+        let st = self.lock();
+        let read: Vec<SetUpRead> = [call.instance(), call.other()]
+            .iter()
+            .flatten()
+            .filter_map(|i| {
+                let net = st.host.guarded_at(i.key(), || inst_id(i))?;
+                Some((i.key(), net, i.get_f64(hv)?))
+            })
+            .collect();
+        (!read.is_empty()).then_some(read)
+    }
+
+    /// Host: writes back a guarded enemy's hull that its own code raised over a
+    /// confirmed kill.
+    fn set_up_after(&self, call: &Call<'_>, read: &[SetUpRead]) {
+        let Some(hv) = self.hull else { return };
+        for inst in [call.instance(), call.other()].into_iter().flatten() {
+            let Some(&(_, net, before)) = read.iter().find(|(k, _, _)| *k == inst.key()) else {
+                continue;
+            };
+            let Some(now) = inst.get_f64(hv) else {
+                continue;
+            };
+            let back = self.lock().host.written_over(net, before, now);
+            if let Some(h) = back {
+                let _ = inst.set_f64(hv, h);
+                log_limited!(
+                    log::Level::Info,
+                    "damage-set-up-kept",
+                    "shared damage: claim on {net} kept past the enemy's set-up: its own code raised its hull from {before:.1} to {now:.1}; written back"
+                );
+            }
+        }
+    }
+
+    fn bracket_before(&self, call: &Call<'_>, src: u16, status: bool) -> Bracket {
         let ctx = self.context(call, status);
         let fx = DamageSettings::status_on();
-        let (before, before_fx) = self.sweep(call, fx);
+        // The status channel and a game without the ancestry builtin read
+        // everything.
+        let scope = if fx || self.is_ancestor.is_none() {
+            Scope::All
+        } else {
+            self.lock().scopes.scope(src)
+        };
+        let (before, before_fx) = self.read(call, scope, fx);
         let audited = self.auditing();
+        let witness = (audited && scope == Scope::Own).then(|| self.sweep(call, false).0);
         let mut st = self.lock();
         st.causes.enter();
         if fx {
@@ -1159,18 +1242,25 @@ impl DamageHooks {
         if audited {
             st.audit.enter();
         }
-        Some(Bracket {
+        Bracket {
             before,
+            witness,
             before_fx,
             ctx,
             audited,
-        })
+        }
     }
 
-    fn bracket_after(&self, call: &Call<'_>, src: u16, b: Option<Bracket>) {
-        let Some(b) = b else { return };
+    fn bracket_after(&self, call: &Call<'_>, src: u16, b: &Bracket) {
         let fx = DamageSettings::status_on();
-        let (mut after, after_fx) = self.sweep(call, fx);
+        let scope = b.before.scope();
+        let (mut after, after_fx) = self.read(call, scope, fx);
+        // An own instance that ended inside the call is left out, as a full
+        // read leaves it out.
+        if scope == Scope::Own {
+            self.drop_gone(call, &b.before, &mut after, b.audited);
+        }
+        let seen = b.witness.as_ref().map(|_| self.sweep(call, false).0);
         let restore = {
             let mut st = self.lock();
             let st = &mut *st;
@@ -1178,13 +1268,18 @@ impl DamageHooks {
                 st.status_causes.leave(src, b.ctx, &b.before_fx, &after_fx);
             }
             let copies = &st.copies;
+            if let (Some(was), Some(now)) = (&b.witness, &seen) {
+                st.causes.witness(src, b.ctx, &b.before, was, now, &|k| {
+                    copies.contains_key(&k)
+                });
+            }
             st.causes
                 .leave(src, b.ctx, &b.before, &after, &|k| copies.contains_key(&k))
         };
         if !restore.is_empty() {
-            self.put_back(call, &restore);
+            self.put_back(call, scope, &restore);
             for (k, h) in restore {
-                after.insert(k, h);
+                after.set(k, h);
             }
         }
         if !b.audited {
@@ -1215,9 +1310,38 @@ impl DamageHooks {
         }
     }
 
+    /// Leaves out of `after` an own instance whose hull changed and that the
+    /// game no longer has. With `every` an unchanged one is looked up too.
+    #[allow(clippy::float_cmp)] // the same variable read twice: changed or not
+    fn drop_gone(&self, call: &Call<'_>, before: &Hulls, after: &mut Hulls, every: bool) {
+        let Hulls::Own(slots) = after else { return };
+        for (slot, inst) in slots.iter_mut().zip([call.instance(), call.other()]) {
+            let Some((key, now)) = *slot else { continue };
+            if !every && before.get(key).is_none_or(|was| was == now) {
+                continue;
+            }
+            let there = inst
+                .filter(|i| i.key() == key)
+                .and_then(|i| i.builtin_value("id").ok())
+                .is_some_and(|id| self.exists(call, &id));
+            if !there {
+                *slot = None;
+            }
+        }
+    }
+
     /// Put copies' hulls back (the host's causes, [`super::cause`]).
-    fn put_back(&self, call: &Call<'_>, hulls: &[(usize, f64)]) {
-        let (Some(solid), Some(hull)) = (self.object(call, &self.solid, SOLID), self.hull) else {
+    fn put_back(&self, call: &Call<'_>, scope: Scope, hulls: &[(usize, f64)]) {
+        let Some(hull) = self.hull else { return };
+        if scope == Scope::Own {
+            for inst in [call.instance(), call.other()].into_iter().flatten() {
+                if let Some((_, h)) = hulls.iter().find(|(k, _)| *k == inst.key()) {
+                    let _ = inst.set_f64(hull, *h);
+                }
+            }
+            return;
+        }
+        let Some(solid) = self.object(call, &self.solid, SOLID) else {
             return;
         };
         let want: HashMap<usize, f64> = hulls.iter().copied().collect();
@@ -1254,6 +1378,25 @@ impl DamageHooks {
                 st.gone_watch.values().map(|g| g.1).sum::<f64>()
             );
             log::info!("{}", st.audit.line());
+            let m = st.causes.missed();
+            let mut by: Vec<(u16, u64)> = m.by_source.iter().map(|(s, n)| (*s, *n)).collect();
+            by.sort_unstable_by_key(|(s, n)| (std::cmp::Reverse(*n), *s));
+            let by: Vec<String> = by
+                .iter()
+                .map(|(s, n)| {
+                    let name = AUDIT_SITES.get(usize::from(*s)).copied().unwrap_or("?");
+                    format!("{name}={n}")
+                })
+                .collect();
+            log::info!(
+                "damage audit of the brackets' reads: {} brackets that read their call's own instances checked against a read of every enemy; changes they missed on copies {} ({:.1} hull; {} in a context that counts), on other instances {}; by source: [{}]",
+                m.checked,
+                m.changes,
+                m.hull,
+                m.counted,
+                m.others,
+                by.join(", ")
+            );
             for l in st.audit.table() {
                 log::info!("{l}");
             }
@@ -1304,15 +1447,22 @@ pub fn register(ctx: &ModContext, d: &Arc<DamageHooks>) -> usize {
         let mut st = d.lock();
         for &name in AUDIT_SITES {
             let src = st.audit.register(name);
+            if ELSEWHERE_SITES.contains(&name) {
+                st.scopes.know(src);
+            }
             let status = STATUS_SITES.contains(&name);
             let (a, b) = (Arc::clone(d), Arc::clone(d));
             match ctx.hook(
                 name,
-                move |call| a.bracket_before(call, status),
-                move |call, before| b.bracket_after(call, src, before),
+                move |call| a.around_before(call, src, status),
+                move |call, before| b.around_after(call, src, before),
             ) {
                 Ok(()) => n += 1,
-                Err(e) => log::warn!("shared damage bracket: {name}: {e}"),
+                Err(e) => {
+                    log::warn!("shared damage bracket: {name}: {e}");
+                    // A protection: without it co-op runs are off.
+                    crate::loadout_glue::note_failed(name);
+                }
             }
         }
     }

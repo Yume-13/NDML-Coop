@@ -38,6 +38,8 @@ use ndml_sdk::{Call, Value};
 
 use super::super::state::{self, Captured, Reflect, Stats};
 use super::WorldHooks;
+use crate::ids::{InstKey, KeyMap};
+use crate::world::marks;
 
 /// A reference to a copy that does not exist yet is given up after this
 /// many running frames (`GenState::run_frames`).
@@ -194,6 +196,17 @@ struct Live {
     ref_sig: Vec<u64>,
 }
 
+/// What the host recorded of an instance before its first state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Marks {
+    /// `instance_copy` made it.
+    by_copy: bool,
+    /// It ran its user event 0 (the set-up step).
+    setup: bool,
+    /// Another instance ran its user event 1.
+    maker_event1: bool,
+}
+
 /// Generic transfer state (both roles).
 #[derive(Debug, Default)]
 pub(super) struct GenState {
@@ -205,19 +218,18 @@ pub(super) struct GenState {
     /// Host: instances whose last state went out as they ended
     /// ([`WorldHooks::gen_host_last_now`]): taken ahead of their despawns.
     ends_ahead: HashSet<NetId>,
-    /// Host: instances `instance_copy` made (key, frame): their first state
-    /// says so ([`state::ORIGIN_BUILTIN`]).
-    pub(super) copy_born: HashMap<usize, u64>,
+    /// Host: instances `instance_copy` made (by instance, the frame): their
+    /// first state says so ([`marks::born_by_copy`]).
+    pub(super) copy_born: KeyMap<i64, u64>,
     /// Host: instances that ran user event 0 (the set-up step), seen by the
-    /// loader's event observer (key, frame).
-    pub(super) setup_seen: HashMap<usize, u64>,
-    /// Host: instances whose user event 1 another instance ran (key,
-    /// frame), outside their own user event 0
-    /// ([`state::MAKER_EVENT_BUILTIN`]).
-    pub(super) event1_by_maker: HashMap<usize, u64>,
+    /// loader's event observer (by instance, the frame).
+    pub(super) setup_seen: KeyMap<i64, u64>,
+    /// Host: instances whose user event 1 another instance ran (by instance,
+    /// the frame), outside their own user event 0 ([`marks::event1_mark`]).
+    pub(super) event1_by_maker: KeyMap<i64, u64>,
     /// Host: instances inside their own user event 0 now (its user event 1
     /// from there is the set-up's own: a Serpent link's chain).
-    pub(super) in_setup: HashSet<usize>,
+    pub(super) in_setup: KeyMap<i64>,
     /// Client: first states held until their maker's is written (net id,
     /// running frame first held: `run_frames`).
     pub(super) held_for_maker: HashMap<NetId, u64>,
@@ -272,6 +284,12 @@ pub(super) struct GenState {
 }
 
 impl GenState {
+    /// Client: the kept first state of `net`'s copy, which a host word reaches
+    /// as a repair does.
+    pub(super) fn kept_vars(&mut self, net: NetId) -> Option<&mut Vec<(String, StateValue)>> {
+        self.kept.get_mut(&net).map(|c| &mut c.vars)
+    }
+
     /// Host, the partner back (a resync): the name tables start again and
     /// each live instance's first state goes again; returns them (net, id,
     /// object, first) with the repair base cleared.
@@ -284,6 +302,89 @@ impl GenState {
             (n, g.id.clone(), g.object, g.first.clone())
         })
         .collect()
+    }
+
+    /// Host, at an instance's first state: what was recorded of `inst`
+    /// before, each record taken. Records older than 600 frames go.
+    fn take_marks(&mut self, inst: Option<InstKey>, frame: u64) -> Marks {
+        let recent = |_: usize, _: i64, f: &mut u64| frame.saturating_sub(*f) < 600;
+        self.copy_born.retain(recent);
+        self.setup_seen.retain(recent);
+        self.event1_by_maker.retain(recent);
+        let Some(inst) = inst else {
+            return Marks::default();
+        };
+        Marks {
+            by_copy: self.copy_born.remove(inst.addr, inst.stamp).is_some(),
+            setup: self.setup_seen.remove(inst.addr, inst.stamp).is_some(),
+            maker_event1: self.event1_by_maker.remove(inst.addr, inst.stamp).is_some(),
+        }
+    }
+
+    /// Both roles, a run's start: the last run's tables go, the name tables
+    /// first. Kept: the observer's flag and records, the running-frame count
+    /// and the once-only log set.
+    pub(super) fn run_start(&mut self) {
+        let next = Self {
+            observer: self.observer,
+            copy_born: std::mem::take(&mut self.copy_born),
+            setup_seen: std::mem::take(&mut self.setup_seen),
+            event1_by_maker: std::mem::take(&mut self.event1_by_maker),
+            in_setup: std::mem::take(&mut self.in_setup),
+            run_frames: self.run_frames,
+            ref_numbers_seen: std::mem::take(&mut self.ref_numbers_seen),
+            ..Self::default()
+        };
+        *self = next;
+    }
+
+    /// Host: `vars` by index into `object`'s names list (compacted), and the
+    /// `StateNames` for names new to the list, which must go first.
+    pub(super) fn index_vars(
+        &mut self,
+        object: u16,
+        vars: &[(String, StateValue)],
+    ) -> (Vec<Message>, Vec<(u16, StateValue)>) {
+        let table = self.host_names.entry(object).or_default();
+        let base = u16::try_from(table.len()).unwrap_or(u16::MAX);
+        let mut new = Vec::new();
+        let mut out = Vec::with_capacity(vars.len());
+        for (k, v) in vars {
+            let ix = if let Some(ix) = table.get(k) {
+                *ix
+            } else {
+                let ix = u16::try_from(table.len()).unwrap_or(u16::MAX);
+                table.insert(k.clone(), ix);
+                new.push(k.clone());
+                ix
+            };
+            out.push((ix, v.clone().compact()));
+        }
+        let names = if new.is_empty() {
+            Vec::new()
+        } else {
+            StateNames::split(object, base, new)
+                .into_iter()
+                .map(Message::StateNames)
+                .collect()
+        };
+        (names, out)
+    }
+
+    /// Client: a name table's part into `object`'s list.
+    fn take_names(&mut self, n: &StateNames) {
+        let list = self.client_names.entry(n.object).or_default();
+        let base = usize::from(n.base);
+        if list.len() < base {
+            list.resize(base, String::new());
+        }
+        for (i, name) in n.names.iter().enumerate() {
+            if base + i < list.len() {
+                list[base + i].clone_from(name);
+            } else {
+                list.push(name.clone());
+            }
+        }
     }
 
     /// Client: the copies made here that lack what they were born with:
@@ -342,18 +443,18 @@ impl GenState {
         })
     }
 
-    /// Client, each run step: copies the table no longer knows lose their
-    /// `made` entry and kept first state, except one that died here on a kill
-    /// claim not settled yet (`open`): a refusal remakes it from the kept
-    /// state.
+    /// Client, each run step: copies whose states have nowhere to go lose their
+    /// entries, except one that died here on a kill claim not settled yet
+    /// (`open`): a refusal remakes it from the kept state.
     pub(super) fn forget_gone(
         &mut self,
         client: &crate::world::client::ClientWorld,
         open: &[NetId],
     ) {
-        let here = |n: &NetId| client.is_known(*n) || open.contains(n);
+        let here = |n: &NetId| client.takes_states(*n) || open.contains(n);
         self.kept.retain(|n, _| here(n));
         self.made.retain(|n, _| here(n));
+        self.ready.retain(|r| here(&r.0));
     }
 
     /// Client: the first state of `net` is here (complete, not applied yet).
@@ -362,7 +463,7 @@ impl GenState {
     }
 
     /// Client: the maker the first state of `net` names
-    /// ([`state::MAKER_BUILTIN`]), if any.
+    /// ([`marks::maker`]), if any.
     pub(super) fn first_maker(&self, net: NetId) -> Option<NetId> {
         let c = self.kept.get(&net).or_else(|| {
             self.ready
@@ -370,10 +471,7 @@ impl GenState {
                 .find(|r| r.0 == net && r.1 == 0)
                 .map(|r| &r.2)
         })?;
-        c.builtins.iter().find_map(|(i, v)| match v {
-            StateValue::Instance(m) if *i == state::MAKER_BUILTIN && *m != net => Some(*m),
-            _ => None,
-        })
+        marks::maker_of(&c.builtins, net)
     }
 
     /// Client: order a frame's copies so that a maker is made (and its state
@@ -417,10 +515,10 @@ impl GenState {
         let mut out = Vec::new();
         if let Some(c) = c {
             c.vars.iter().for_each(|(_, v)| walk(v, &mut out));
-            c.builtins
-                .iter()
-                .filter(|(i, _)| *i == state::MAKER_BUILTIN)
-                .for_each(|(_, v)| walk(v, &mut out));
+            out.extend(marks::marks(&c.builtins).filter_map(|m| match m {
+                marks::Mark::Maker(n) => Some(n),
+                _ => None,
+            }));
         }
         out.retain(|n| *n != net);
         out.sort_unstable();
@@ -531,31 +629,7 @@ impl WorldHooks {
     fn send(&self, net: NetId, object: u16, seq: u16, c: &Captured) {
         // Variables by index into per-object name lists sent once (`StateNames`),
         // numbers in fewer bytes.
-        let mut st = self.lock();
-        let table = st.transfer.host_names.entry(object).or_default();
-        let base = u16::try_from(table.len()).unwrap_or(u16::MAX);
-        let mut new = Vec::new();
-        let mut vars = Vec::with_capacity(c.vars.len());
-        for (k, v) in &c.vars {
-            let ix = if let Some(ix) = table.get(k) {
-                *ix
-            } else {
-                let ix = u16::try_from(table.len()).unwrap_or(u16::MAX);
-                table.insert(k.clone(), ix);
-                new.push(k.clone());
-                ix
-            };
-            vars.push((ix, v.clone().compact()));
-        }
-        drop(st);
-        let mut msgs: Vec<Message> = if new.is_empty() {
-            Vec::new()
-        } else {
-            StateNames::split(object, base, new)
-                .into_iter()
-                .map(Message::StateNames)
-                .collect()
-        };
+        let (mut msgs, vars) = self.gen_index_vars(object, &c.vars);
         let compact = |v: &[(u8, StateValue)]| -> Vec<(u8, StateValue)> {
             v.iter().map(|(k, v)| (*k, v.clone().compact())).collect()
         };
@@ -594,10 +668,13 @@ impl WorldHooks {
         let Some(mut c) = self.host_capture(call, &id, &mut stats) else {
             return;
         };
+        let inst = crate::ids::id_number(&id).map(|stamp| InstKey { addr: key, stamp });
         // Dependencies it refers to (and the non-enemy that made it, if
         // that is still there) are replicated first, and its state read
         // again so that it names them.
-        let maker = self.take_maker(key).filter(|m| self.exists(call, &m.2));
+        let maker = inst
+            .and_then(|i| self.take_maker(i))
+            .filter(|m| self.exists(call, &m.2));
         let mut candidates = stats.not_replicated.clone();
         candidates.extend(maker.clone());
         if self.take_deps(call, &candidates) > 0 {
@@ -611,44 +688,31 @@ impl WorldHooks {
         // exactly when the host's instance ran user event 0 before its
         // first state; without it, the `instance_copy` rule (a copy of
         // an instance that already ran it).
-        let (by_copy, ran, observed) = {
+        let (marks, observed) = {
             let mut st = self.lock();
             let t = &mut st.transfer;
-            t.copy_born.retain(|_, f| frame.saturating_sub(*f) < 600);
-            t.setup_seen.retain(|_, f| frame.saturating_sub(*f) < 600);
-            t.event1_by_maker
-                .retain(|_, f| frame.saturating_sub(*f) < 600);
-            (
-                t.copy_born.remove(&key).is_some(),
-                t.setup_seen.remove(&key).is_some(),
-                t.observer,
-            )
+            (t.take_marks(inst, frame), t.observer)
         };
+        let (by_copy, ran) = (marks.by_copy, marks.setup);
         let no_setup = if observed { !ran } else { by_copy };
         let mut first = c.clone();
         if no_setup {
-            first
-                .builtins
-                .push((state::ORIGIN_BUILTIN, StateValue::Whole(state::ORIGIN_COPY)));
+            first.builtins.push(marks::born_by_copy());
         }
         // What follows it now goes with it, whoever made it: a copy that
         // runs its own set-up is given only what it lacks.
         self.followers_attach(call, &id, &mut first);
         // Its maker ran its user event 1 (a car's trails): the copy
         // runs it after its set-up.
-        if !no_setup && self.lock().transfer.event1_by_maker.remove(&key).is_some() {
-            first
-                .builtins
-                .push((state::MAKER_EVENT_BUILTIN, StateValue::Whole(1)));
+        if !no_setup && marks.maker_event1 {
+            first.builtins.push(marks::event1_mark());
         }
         // Its maker, when that is replicated: the copy waits for it.
         if let Some(m) = maker
             .as_ref()
             .and_then(|m| self.lock().host.net_id_for(m.0, &m.2))
         {
-            first
-                .builtins
-                .push((state::MAKER_BUILTIN, StateValue::Instance(m)));
+            first.builtins.push(marks::maker(m));
         }
         self.send(net, object, 0, &first);
         let sent = first;
@@ -923,7 +987,7 @@ impl WorldHooks {
     /// instance gained variables) sends the new ones and what the narrow rule
     /// would send with them, and leaves the window's history as it is; a
     /// periodic one judges the window and starts the next. Either is stamped
-    /// with the instance's age ([`state::AGE_BUILTIN`]).
+    /// with the instance's age ([`marks::age`]).
     #[allow(clippy::too_many_arguments)] // one repair's facts; a struct would only rename them
     fn gen_repair(
         &self,
@@ -1008,11 +1072,7 @@ impl WorldHooks {
             g.seq = g.seq.wrapping_add(1).max(1);
             (d, g.seq)
         };
-        let age = frame.saturating_sub(born);
-        diff.builtins.push((
-            state::AGE_BUILTIN,
-            StateValue::Whole(i32::try_from(age).unwrap_or(i32::MAX)),
-        ));
+        diff.builtins.push(marks::age(frame.saturating_sub(born)));
         self.send(net, object, seq, &diff);
     }
 
@@ -1089,11 +1149,7 @@ impl WorldHooks {
             (d, g.seq)
         };
         let mut diff = diff;
-        let age = frame.saturating_sub(born);
-        diff.builtins.push((
-            state::AGE_BUILTIN,
-            StateValue::Whole(i32::try_from(age).unwrap_or(i32::MAX)),
-        ));
+        diff.builtins.push(marks::age(frame.saturating_sub(born)));
         self.send(net, object, seq, &diff);
         true
     }
@@ -1199,10 +1255,8 @@ impl WorldHooks {
                 let seq = g.seq;
                 (d, seq)
             };
-            diff.builtins.push((
-                state::AGE_BUILTIN,
-                StateValue::Whole(i32::try_from(frame.saturating_sub(born_at)).unwrap_or(i32::MAX)),
-            ));
+            diff.builtins
+                .push(marks::age(frame.saturating_sub(born_at)));
             self.send(net, object, seq, &diff);
             ahead.insert(net);
         }
@@ -1313,18 +1367,7 @@ impl WorldHooks {
             let expanded;
             let p = match m {
                 Message::StateNames(n) => {
-                    let list = st.transfer.client_names.entry(n.object).or_default();
-                    let base = usize::from(n.base);
-                    if list.len() < base {
-                        list.resize(base, String::new());
-                    }
-                    for (i, name) in n.names.iter().enumerate() {
-                        if base + i < list.len() {
-                            list[base + i].clone_from(name);
-                        } else {
-                            list.push(name.clone());
-                        }
-                    }
+                    st.transfer.take_names(n);
                     return false;
                 }
                 Message::InstanceStateIx(p) => {
@@ -1438,7 +1481,7 @@ impl WorldHooks {
     /// Client: the states ready to apply now (first states and repairs of
     /// copies made here), in order; the rest wait. A repair waits until its
     /// copy is as old as the host's instance was when read
-    /// ([`state::AGE_BUILTIN`]), later ones of the same copy behind it; a
+    /// ([`marks::age`]), later ones of the same copy behind it; a
     /// copy made again (a refused kill) takes them at once, and so does a
     /// copy whose last state came (a repair with no stamp,
     /// [`Self::gen_host_last_now`]: its despawn is next).
@@ -1463,7 +1506,7 @@ impl WorldHooks {
                 Some(m) => {
                     let copy_age = frame.saturating_sub(m.born);
                     let stamp = (seq > 0 && !m.again)
-                        .then(|| state::stamped_age(&c))
+                        .then(|| marks::age_of(&c.builtins))
                         .flatten();
                     if !ending.contains(&net)
                         && !members.contains(&(net, seq))
@@ -1480,7 +1523,7 @@ impl WorldHooks {
                     }
                     todo.push((net, seq, c, m.id.clone()));
                 }
-                None if st.client.is_known(net) => keep.push((net, seq, c)),
+                None if st.client.takes_states(net) => keep.push((net, seq, c)),
                 None => {}
             }
         }
@@ -1503,7 +1546,7 @@ impl WorldHooks {
             if !self.exists(call, &id) {
                 // Deactivated (a freeze, or asleep outside the active region),
                 // not gone: kept for when it is active again.
-                if self.lock().client.is_known(net) {
+                if self.lock().client.takes_states(net) {
                     self.lock().transfer.ready.push((net, seq, c));
                     blocked.insert(net);
                 } else if seq > 0 && open.contains(&net) {
@@ -1559,7 +1602,7 @@ impl WorldHooks {
             let _ = not_shared;
             let mut stats = Stats::default();
             let id_of = |n: NetId| self.lock().client.id_of(n);
-            let setup = seq == 0 && !state::born_by_copy(&c);
+            let setup = seq == 0 && !marks::born_by_copy_in(&c.builtins);
             if setup {
                 // The game's own set-up step (user event 0, as
                 // `oEnemySpawner_Alarm_1` runs it), with the host's state
@@ -1576,7 +1619,7 @@ impl WorldHooks {
                     &mut Stats::default(),
                 );
                 if let Some(eu) = self.h.event_user {
-                    let event1 = state::maker_ran_event1(&c);
+                    let event1 = marks::maker_ran_event1(&c.builtins);
                     let _ = call.with(&id, |inst, _| {
                         self.lock().building = Some(inst.key());
                         let _ = inst.call_builtin(eu, &[0.0.into()]);
@@ -1783,11 +1826,8 @@ impl WorldHooks {
     /// Client: the followers a first state with a set-up carries, kept for
     /// [`Self::gen_followers_due`].
     fn gen_followers_later(&self, net: NetId, c: &Captured) {
-        let f: Vec<(u8, StateValue)> = c
-            .builtins
-            .iter()
-            .filter(|(i, _)| *i == super::followers::FOLLOWER_BUILTIN)
-            .cloned()
+        let f: Vec<(u8, StateValue)> = marks::followers(&c.builtins)
+            .map(|v| marks::follower(v.clone()))
             .collect();
         if f.is_empty() {
             return;
@@ -2049,7 +2089,7 @@ fn gained_names(last: &Captured, now: &[String]) -> Vec<String> {
 /// Client: a repair with no age stamp (a resync's, an instance's last
 /// state): applied at once, with every state of its copy still waiting.
 fn at_once(seq: u16, c: &Captured) -> bool {
-    seq > 0 && state::stamped_age(c).is_none()
+    seq > 0 && marks::age_of(&c.builtins).is_none()
 }
 
 /// Host: out of the paced queue, in queue order, every message that must go
@@ -2136,14 +2176,7 @@ fn sort_makers_first(todo: &mut [(NetId, u16, Captured, Value)]) {
     let makers: HashMap<NetId, NetId> = todo
         .iter()
         .filter(|t| t.1 == 0)
-        .filter_map(|t| {
-            t.2.builtins.iter().find_map(|(i, v)| match v {
-                StateValue::Instance(m) if *i == state::MAKER_BUILTIN && *m != t.0 => {
-                    Some((t.0, *m))
-                }
-                _ => None,
-            })
-        })
+        .filter_map(|t| marks::maker_of(&t.2.builtins, t.0).map(|m| (t.0, m)))
         .collect();
     let firsts: Vec<NetId> = todo.iter().filter(|t| t.1 == 0).map(|t| t.0).collect();
     let depth = |mut n: NetId| {
@@ -2202,32 +2235,7 @@ impl WorldHooks {
         object: u16,
         vars: &[(String, StateValue)],
     ) -> (Vec<Message>, Vec<(u16, StateValue)>) {
-        let mut st = self.lock();
-        let table = st.transfer.host_names.entry(object).or_default();
-        let base = u16::try_from(table.len()).unwrap_or(u16::MAX);
-        let mut new = Vec::new();
-        let mut out = Vec::with_capacity(vars.len());
-        for (k, v) in vars {
-            let ix = if let Some(ix) = table.get(k) {
-                *ix
-            } else {
-                let ix = u16::try_from(table.len()).unwrap_or(u16::MAX);
-                table.insert(k.clone(), ix);
-                new.push(k.clone());
-                ix
-            };
-            out.push((ix, v.clone().compact()));
-        }
-        drop(st);
-        let names = if new.is_empty() {
-            Vec::new()
-        } else {
-            StateNames::split(object, base, new)
-                .into_iter()
-                .map(Message::StateNames)
-                .collect()
-        };
-        (names, out)
+        self.lock().transfer.index_vars(object, vars)
     }
 
     /// Client: variables by index back to names (expanded); those whose name
@@ -2253,10 +2261,7 @@ impl WorldHooks {
     /// game knows whose first state is not written yet (the copy's set-up
     /// step reads its maker). At most [`MAKER_WAIT_FRAMES`].
     fn gen_hold_for_maker(&self, net: NetId, c: &Captured) -> bool {
-        let Some(m) = c.builtins.iter().find_map(|(i, v)| match v {
-            StateValue::Instance(m) if *i == state::MAKER_BUILTIN && *m != net => Some(*m),
-            _ => None,
-        }) else {
+        let Some(m) = marks::maker_of(&c.builtins, net) else {
             return false;
         };
         let mut st = self.lock();
@@ -2467,6 +2472,57 @@ mod tests {
         assert_eq!(held, vec![(40, other)], "its leader let go: dropped");
     }
 
+    /// A copy the table left out takes no more states: its entries go at the
+    /// next run step, unless it died here on an open kill claim.
+    #[test]
+    fn a_skipped_copys_states_go() {
+        use crate::world::client::ClientWorld;
+        let spawn = |n: NetId| {
+            Message::EnemySpawn(ndml_net::msg::EnemySpawn {
+                net_id: n,
+                object: 853,
+                x: 0.0,
+                y: 0.0,
+                angle: 0.0,
+                hull: 1.0,
+                hull_max: 1.0,
+                flags: 0,
+            })
+        };
+        let made = || Made {
+            id: Value::Bool(false),
+            object: 853,
+            born: 0,
+            again: false,
+            first_done: true,
+        };
+        let mut c = ClientWorld::default();
+        for n in [1, 2] {
+            c.on_message(spawn(n));
+        }
+        c.player_stepped();
+        let _ = c.begin_frame(None);
+        c.spawned(1, 11, Value::Real(100_001.0));
+        c.spawned(2, 12, Value::Real(100_002.0));
+        let mut g = GenState::default();
+        for n in [1, 2] {
+            g.made.insert(n, made());
+            g.kept.insert(n, Captured::default());
+            g.ready.push((n, 3, Captured::default()));
+        }
+        c.skipped(1);
+        g.forget_gone(&c, &[]);
+        assert!(!g.made.contains_key(&1) && !g.kept.contains_key(&1));
+        assert_eq!(g.ready.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2]);
+        assert!(g.made.contains_key(&2) && g.kept.contains_key(&2), "live");
+        // An open claim keeps them.
+        g.made.insert(1, made());
+        g.ready.push((1, 4, Captured::default()));
+        g.forget_gone(&c, &[1]);
+        assert!(g.made.contains_key(&1));
+        assert_eq!(g.ready.len(), 2);
+    }
+
     /// A state part is taken only once every variable's name is here.
     #[test]
     fn a_state_waits_for_the_names_of_its_variables() {
@@ -2551,7 +2607,7 @@ mod tests {
     #[test]
     fn a_last_state_is_applied_at_once() {
         let aged = Captured {
-            builtins: vec![(state::AGE_BUILTIN, StateValue::Whole(240).compact())],
+            builtins: vec![compact(marks::age(240))],
             ..Captured::default()
         };
         assert!(!at_once(3, &aged), "a repair waits for its age");
@@ -2777,9 +2833,7 @@ mod tests {
         // whose own spawn has not come.
         let mut g = GenState::default();
         let mut first = cap(&[]);
-        first
-            .builtins
-            .push((state::MAKER_BUILTIN, StateValue::Instance(17)));
+        first.builtins.push(marks::maker(17));
         g.kept.insert(12, first);
         let mut c = ClientWorld::default();
         c.on_message(spawn(12, 853));
@@ -2804,9 +2858,7 @@ mod tests {
         // A maker that never comes: made without it at the bound.
         let mut g = GenState::default();
         let mut first = cap(&[]);
-        first
-            .builtins
-            .push((state::MAKER_BUILTIN, StateValue::Instance(999)));
+        first.builtins.push(marks::maker(999));
         g.kept.insert(12, first);
         let mut c = ClientWorld::default();
         c.on_message(spawn(12, 853));
@@ -2854,6 +2906,107 @@ mod tests {
             h.last.vars.is_empty() && h.moved.is_none(),
             "the next repair is whole"
         );
+    }
+
+    /// The name tables start again with every run on both games, so a
+    /// joining game restarted between two runs resolves the new run's names.
+    #[test]
+    fn a_run_start_sends_the_name_tables_again() {
+        let vars = vec![
+            ("isBoss".to_owned(), StateValue::Real(1.0)),
+            ("phase".to_owned(), StateValue::Real(2.0)),
+        ];
+        let mut host = GenState::default();
+        let mut old_client = GenState::default();
+        let (names, ix) = host.index_vars(3, &vars);
+        for m in &names {
+            let Message::StateNames(n) = m else {
+                panic!("names first")
+            };
+            old_client.take_names(n);
+        }
+        assert!(old_client.names_known(3, &ix), "the first run's");
+        host.run_start();
+        old_client.run_start();
+        let mut fresh = GenState::default();
+        let (names, ix) = host.index_vars(3, &vars);
+        assert!(!names.is_empty(), "the names go again");
+        for m in &names {
+            let Message::StateNames(n) = m else {
+                panic!("names first")
+            };
+            assert_eq!(n.base, 0, "from the list's start");
+            fresh.take_names(n);
+            old_client.take_names(n);
+        }
+        assert!(fresh.names_known(3, &ix), "a restarted joining game");
+        assert!(old_client.names_known(3, &ix), "the same joining game");
+    }
+
+    /// What the host recorded of an instance before its first state is that
+    /// instance's alone, and each record goes with its first state.
+    #[test]
+    fn an_instances_records_are_not_a_later_instances_at_its_address() {
+        const K: usize = 0x7000;
+        let older = Some(InstKey { addr: K, stamp: 1 });
+        let newer = Some(InstKey { addr: K, stamp: 2 });
+        let mut g = GenState::default();
+        g.setup_seen.insert(K, 1, 5);
+        g.copy_born.insert(K, 1, 5);
+        g.event1_by_maker.insert(K, 1, 5);
+        assert_eq!(
+            g.take_marks(newer, 10),
+            Marks::default(),
+            "the newer one's: none"
+        );
+        assert_eq!(
+            g.take_marks(older, 10),
+            Marks {
+                by_copy: true,
+                setup: true,
+                maker_event1: true
+            }
+        );
+        assert_eq!(g.take_marks(older, 10), Marks::default(), "taken");
+        // Records older than 600 frames go.
+        g.setup_seen.insert(K, 2, 5);
+        g.copy_born.insert(K + 1, 3, 5);
+        assert_eq!(g.take_marks(newer, 700), Marks::default());
+        assert!(g.copy_born.is_empty() && g.setup_seen.is_empty());
+    }
+
+    /// A run's start leaves nothing of the last run's tables, except what the
+    /// event observer saw and whether it runs.
+    #[test]
+    fn a_run_start_forgets_the_last_runs_tables() {
+        let mut g = GenState {
+            observer: true,
+            ..GenState::default()
+        };
+        g.host_names.entry(3).or_default().insert("phase".into(), 0);
+        g.client_names.insert(3, vec!["phase".into()]);
+        g.parts.insert((5, 0), Vec::new());
+        g.ready.push((5, 1, Captured::default()));
+        g.kept.insert(5, Captured::default());
+        let welcome = Message::Welcome {
+            peer: ndml_net::PeerId(1),
+            peers: 2,
+        };
+        g.outq.push_back((welcome, 10));
+        g.host_new.push((6, 60, Value::Real(1.0), 3, 1));
+        g.held_for_maker.insert(5, 1);
+        g.waiting.push((5, "leader".into(), 6, 1));
+        g.setup_seen.insert(70, 7, 1);
+        g.run_frames = 9;
+        g.run_start();
+        // A fresh value with only the kept fields carried.
+        let mut fresh = GenState {
+            observer: true,
+            run_frames: 9,
+            ..GenState::default()
+        };
+        fresh.setup_seen.insert(70, 7, 1);
+        assert_eq!(format!("{g:?}"), format!("{fresh:?}"));
     }
 
     #[test]
@@ -3033,15 +3186,19 @@ mod tests {
     #[test]
     fn a_repair_says_its_age_through_the_compact_form() {
         let mut c = cap(&[("phase", StateValue::Real(1.0))]);
-        assert_eq!(state::stamped_age(&c), None);
-        c.builtins
-            .push((state::AGE_BUILTIN, StateValue::Whole(61).compact()));
-        assert_eq!(state::stamped_age(&c), Some(61));
+        assert_eq!(marks::age_of(&c.builtins), None);
+        c.builtins.push(compact(marks::age(61)));
+        assert_eq!(marks::age_of(&c.builtins), Some(61));
         c.builtins = c
             .builtins
             .into_iter()
             .map(|(i, v)| (i, v.expanded()))
             .collect();
-        assert_eq!(state::stamped_age(&c), Some(61));
+        assert_eq!(marks::age_of(&c.builtins), Some(61));
+    }
+
+    /// An entry as sent (compact).
+    fn compact((i, v): (u8, StateValue)) -> (u8, StateValue) {
+        (i, v.compact())
     }
 }

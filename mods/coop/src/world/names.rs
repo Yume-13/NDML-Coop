@@ -39,8 +39,8 @@ pub const CONTROLLER_END_STEP: &str = "gml_Object_oController_Step_2";
 /// Enemy (and homing shot) target choice; copies the target's position into
 /// `targetX/Y/Hspeed/Vspeed`. Overwriting those after it works.
 pub const CHOOSE_TARGET: &str = "gml_Script_chooseTarget";
-/// `instance_create(x, y, obj)` (502 callers): the client's veto, part
-/// tracking on both sides, and the client's host-ordered spawns.
+/// `instance_create(x, y, obj)`: the client's veto, part tracking on both
+/// sides, and the client's host-ordered spawns.
 pub const INSTANCE_CREATE: &str = "gml_Script_instance_create";
 /// Leaving a freeze: activates the region around the view.
 pub const ACTIVATE_REGION: &str = "gml_Script_activateRegion";
@@ -67,6 +67,30 @@ pub const WAVE_ALARMS: [&str; 6] = [
 ];
 /// Creates an `oEnemySpawner` (also called by black holes): skipped on a client.
 pub const SPAWN_ENEMIES: &str = "gml_Script_spawnEnemies";
+/// Scripts by which an enemy ends itself for being outside this game's view
+/// (`viewX`, `viewY`, `viewWidth`, `viewHeight`), besides the game's general
+/// one, `destroyOutside`, which no replicated copy runs either (the shots'
+/// bracket, `shots_glue.rs`, calls `WorldHooks::skip_view_death` first):
+/// the two that test the view inline. The joining game's view is not the
+/// host's, so on a copy they would end it early or late; the host's end comes
+/// as a despawn. A list by name: nothing else in the game marks these two.
+pub const COPY_VIEW_DEATHS: [&str; 2] = [
+    "gml_Script_starEaterDestroyOutside",
+    // The cargo engine's and cars' Step: past the view and moving away, the
+    // train ends (`destroyOutside`, `instance_destroy`).
+    "gml_Script_destroyTrain",
+];
+/// Not a game function: the shared world's name when an essential handle was
+/// not found and none of its hooks register.
+pub const WORLD_HANDLES: &str =
+    "the shared world (an essential script, builtin or variable not found)";
+/// Not a game function: the copies' Step hold's event observer.
+pub const COPY_STEP_HOLD: &str = "the copies' Step hold (an event observer)";
+/// Not a game function: the stand-in's event observers.
+pub const STANDIN_OBSERVERS: &str = "the stand-in's event observers";
+/// Not a game function: the stand-in's wrap of the death scripts, which
+/// other areas hook too.
+pub const STANDIN_DEATHS: &str = "the stand-in's wrap of the death scripts";
 /// The death effect alone (`createExplosion(undefined x4)` as the enemy).
 pub const CREATE_EXPLOSION: &str = "gml_Script_createExplosion";
 /// A Serpent's user event 1: builds its chain with `instance_copy`; logged

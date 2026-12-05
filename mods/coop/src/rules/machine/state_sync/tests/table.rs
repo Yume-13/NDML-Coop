@@ -54,8 +54,12 @@ impl Net {
         self.held.iter().filter(|h| h.1 == to).count()
     }
 
-    /// Game `i` opens its upgrade screen.
+    /// Game `i` opens its upgrade screen, with a shared level unless it
+    /// already has one waiting.
     fn open(&mut self, i: usize) {
+        if !self.g[i].up.opens() {
+            self.reach_level();
+        }
         self.g[i].r.upgrade_opened();
         self.g[i].screen = Some(self.f);
         self.g[i].chose = false;

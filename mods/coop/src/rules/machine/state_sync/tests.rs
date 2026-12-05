@@ -29,6 +29,7 @@ use ndml_net::msg::{Message, PeerId, RulesState};
 use ndml_net::rng::Rng;
 use ndml_net::session::PeerSet;
 
+use super::super::game_model::{Left, UpgradeGame, answer};
 use super::super::{
     Action, Death, FRAME, Observed, PlayerAct, PowersAct, RESUME_COUNT, Rules, RunCtx, UnpauseCall,
 };
@@ -75,6 +76,8 @@ struct Game {
     blind: bool,
     /// Its partner's statements never reach it.
     deaf: bool,
+    /// Its levels and how it leaves a screen ([`UpgradeGame`]).
+    up: UpgradeGame,
 }
 
 type FateFn = Box<dyn FnMut(usize, usize, &Message) -> Fate>;
@@ -127,6 +130,7 @@ impl Net {
                 choose_after: 60,
                 blind: false,
                 deaf: false,
+                up: UpgradeGame::default(),
             }
         };
         Self {
@@ -231,8 +235,13 @@ impl Net {
                 && f - at >= g.choose_after
             {
                 g.chose = true;
-                if !g.r.upgrade_leaving(t) {
-                    g.screen = None;
+                match answer(g.up.pick(), &mut g.r, t) {
+                    Left::Held => {}
+                    Left::Gone => g.screen = None,
+                    Left::Chained(_) => {
+                        g.screen = Some(f);
+                        g.chose = false;
+                    }
                 }
             }
         }
@@ -242,27 +251,30 @@ impl Net {
         self.players();
         let (f, t) = (self.f, self.t);
         for g in &mut self.g {
-            let o = Observed {
+            let o = g.up.shown(Observed {
                 paused: g.paused,
                 gameplay: !g.blind && !g.paused && g.screen.is_none() && !g.over,
                 game_over: g.over,
-                levelup: Some(1.0),
                 ..Observed::default()
-            };
+            });
             for a in g.r.frame(&o, t) {
                 match a {
                     Action::PressPause => g.paused = true,
                     Action::PressUnpause => g.paused = false,
-                    Action::GotoUpgrade if g.blind => {}
+                    Action::GotoUpgrade if g.blind || !g.up.opens() => {}
                     Action::GotoUpgrade => {
                         g.r.upgrade_opened();
                         g.screen = Some(f);
                         g.chose = false;
                     }
-                    Action::ReleaseUpgrade => {
-                        assert!(!g.r.upgrade_leaving(t));
-                        g.screen = None;
-                    }
+                    Action::ReleaseUpgrade => match answer(g.up.release(), &mut g.r, t) {
+                        Left::Held => panic!("a release held"),
+                        Left::Gone => g.screen = None,
+                        Left::Chained(_) => {
+                            g.screen = Some(f);
+                            g.chose = false;
+                        }
+                    },
                     Action::SetXp(_) | Action::SetScore(_) => {}
                 }
             }
@@ -283,6 +295,13 @@ impl Net {
         self.t += FRAME;
         self.f += 1;
         self.deliver();
+    }
+
+    /// Both games reach a level (the shared level-up).
+    fn reach_level(&mut self) {
+        for g in &mut self.g {
+            g.up.levels += 1;
+        }
     }
 
     fn until(&mut self, f: u64) {
@@ -345,6 +364,7 @@ impl Net {
         self.g[1].paused = true;
         self.until(2 * p);
         check(self, "the client's pause", quiet(self))?;
+        self.reach_level();
         self.g[0].r.upgrade_opened();
         self.g[0].screen = Some(self.f);
         self.g[0].chose = false;
@@ -498,6 +518,7 @@ fn a_lane_that_loses_everything_from_the_round_on_converges() {
         }
     }));
     n.until(30);
+    n.reach_level();
     n.g[1].r.upgrade_opened();
     n.g[1].screen = Some(n.f);
     n.g[1].chose = false;

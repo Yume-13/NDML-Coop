@@ -195,6 +195,32 @@ impl ToNewGame {
     pub fn armed(&self) -> bool {
         self.armed
     }
+
+    /// Settles this frame's press from the menu's `alarm[1]` and `newGameCheck`
+    /// (`None` where a read failed). Only a press that both reads show did
+    /// nothing is made again. Any other spends the move.
+    pub fn pressed(&mut self, alarm: Option<f64>, question: Option<bool>) -> Press {
+        let press = match (alarm, question) {
+            (Some(a), _) if a >= 0.0 => Press::Left,
+            (Some(_), Some(false)) => Press::Again,
+            _ => Press::ToPlayer,
+        };
+        if press != Press::Again {
+            self.armed = false;
+        }
+        press
+    }
+}
+
+/// What the move's press of Game Start did ([`ToNewGame::pressed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    /// The game took it: its fade to the new game screen began.
+    Left,
+    /// The player decides from here.
+    ToPlayer,
+    /// Nothing happened: pressed again on the next frame that may.
+    Again,
 }
 
 /// `pos` on the same label when the Co-op row comes (`drawn`) or goes: the
@@ -419,6 +445,40 @@ mod tests {
         t.observe(false);
         t.observe(true);
         assert!(t.due(&facts(true)));
+    }
+
+    /// A press the game answered with its own saved-run question spends the
+    /// move for the link, and so does a failed read.
+    #[test]
+    fn a_press_the_game_answered_with_its_question_is_not_made_again() {
+        let mut t = ToNewGame::default();
+        t.observe(true);
+        assert!(t.due(&facts(true)));
+        assert_eq!(t.pressed(Some(-1.0), Some(true)), Press::ToPlayer);
+        for _ in 0..30 {
+            t.observe(true);
+            assert!(!t.due(&facts(true)), "not asked again");
+        }
+        // A new link arms it again.
+        t.observe(false);
+        t.observe(true);
+        assert!(t.due(&facts(true)));
+        assert_eq!(t.pressed(Some(-1.0), Some(false)), Press::Again);
+        assert!(t.due(&facts(true)));
+        assert_eq!(t.pressed(Some(10.0), Some(false)), Press::Left);
+        assert!(!t.due(&facts(true)));
+        // A read that fails: the player decides, never a press over it.
+        for (alarm, question) in [(None, Some(false)), (Some(-1.0), None), (None, None)] {
+            let mut t = ToNewGame::default();
+            t.observe(true);
+            assert_eq!(
+                t.pressed(alarm, question),
+                Press::ToPlayer,
+                "{alarm:?} {question:?}"
+            );
+            t.observe(true);
+            assert!(!t.due(&facts(true)));
+        }
     }
 
     #[test]

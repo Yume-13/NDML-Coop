@@ -20,17 +20,55 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! Upgrades banished for every co-op run: Last Stand.
+//! Upgrades banished for every co-op run, each on the games it names: Last
+//! Stand on both, the Challenger on the joining game.
 //!
 //! Each game calls the game's own `banishMod(mod)` as `oPowers` once per run,
 //! at the run's first tick past the start gate.
 //! * `oPowers.banishMods` is made by `oPowers_Create_0`: each run has a new one.
 //! * `addModIfValid` refuses a banished mod. The game's banished row shows it.
+//! * Each upgrade screen removes the banished mods from its wild pools, the
+//!   only offer of `mChallenger`.
 
 #![forbid(unsafe_code)]
 
-/// Upgrade objects banished in every co-op run.
-pub const SESSION_BANISHED: &[&str] = &["mLastStand"];
+/// The games a session banish applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whose {
+    /// The host's game and the joining game.
+    Both,
+    /// The joining game only.
+    Joining,
+}
+
+/// An upgrade object banished in every co-op run, on the games of `whose`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Banish {
+    pub object: &'static str,
+    pub whose: Whose,
+}
+
+/// The upgrades banished in every co-op run.
+pub const SESSION_BANISHED: &[Banish] = &[
+    Banish {
+        object: "mLastStand",
+        whose: Whose::Both,
+    },
+    // The Challenger spawns on the game where it is picked, and a joining
+    // game makes no enemies.
+    Banish {
+        object: "mChallenger",
+        whose: Whose::Joining,
+    },
+];
+
+/// The upgrades this game banishes in a co-op run, by its role.
+pub fn banished_here(is_host: bool) -> impl Iterator<Item = &'static str> {
+    SESSION_BANISHED
+        .iter()
+        .filter(move |b| b.whose == Whose::Both || !is_host)
+        .map(|b| b.object)
+}
 
 /// Once per run: true the first time it is asked with `ready` for a run
 /// key, false until the key changes.
@@ -72,8 +110,32 @@ mod tests {
         assert!(l.due(2, true), "after the menu, again");
     }
 
+    /// Last Stand is banished on both games, the Challenger on the joining
+    /// game only.
     #[test]
-    fn last_stand_is_banished() {
-        assert_eq!(SESSION_BANISHED, &["mLastStand"]);
+    fn each_role_banishes_its_own_list() {
+        let host: Vec<_> = banished_here(true).collect();
+        let joining: Vec<_> = banished_here(false).collect();
+        assert_eq!(host, ["mLastStand"]);
+        assert_eq!(joining, ["mLastStand", "mChallenger"]);
+    }
+
+    /// The rule applies once per co-op run past the start gate, by the role
+    /// then. A solo run banishes nothing.
+    #[test]
+    fn a_run_banishes_by_the_role_it_starts_with() {
+        let mut latch = RunLatch::default();
+        let mut run = |key: u32, coop_run_past_gate: bool, is_host: bool| -> Vec<&str> {
+            if latch.due(key, coop_run_past_gate) {
+                banished_here(is_host).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        assert!(run(1, false, false).is_empty(), "at the start gate");
+        assert_eq!(run(1, true, false), ["mLastStand", "mChallenger"]);
+        assert!(run(1, true, false).is_empty(), "once a run");
+        assert!(run(2, false, false).is_empty(), "a solo run");
+        assert_eq!(run(3, true, true), ["mLastStand"], "a run as host");
     }
 }

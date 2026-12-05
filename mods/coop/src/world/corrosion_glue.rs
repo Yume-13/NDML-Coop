@@ -47,6 +47,13 @@ struct Handles {
 
 static CH: OnceLock<Handles> = OnceLock::new();
 
+/// Whether `corrosiveSpread` gives stacks: only from an instance with
+/// `corrosiveStacks` above 0.
+#[must_use]
+pub fn spreads(stacks: Option<f64>) -> bool {
+    stacks.is_some_and(|s| s > 0.0)
+}
+
 /// Resolve the handles and watch the spread.
 pub(super) fn register(ctx: &ModContext, w: &std::sync::Arc<WorldHooks>) {
     let _ = CH.set(Handles {
@@ -84,6 +91,15 @@ impl WorldHooks {
         if self.role() != ROLE_CLIENT {
             return Vec::new();
         }
+        // A dying instance without stacks spreads nothing: skip the reads.
+        let stacks = CH
+            .get()
+            .and_then(|h| h.stacks)
+            .zip(call.instance())
+            .and_then(|(var, me)| me.get_f64(var));
+        if !spreads(stacks) {
+            return Vec::new();
+        }
         self.copy_stacks(call)
     }
 
@@ -115,5 +131,20 @@ impl WorldHooks {
                 &format!("co-op world: corrosiveSpread on a dying copy: {e}"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spreads;
+
+    /// Only a dying instance with stacks to give spreads.
+    #[test]
+    fn only_an_instance_with_stacks_spreads() {
+        assert!(spreads(Some(3.0)));
+        assert!(!spreads(Some(0.0)));
+        assert!(!spreads(Some(-1.0)));
+        assert!(!spreads(Some(f64::NAN)));
+        assert!(!spreads(None), "an asteroid without the variable");
     }
 }

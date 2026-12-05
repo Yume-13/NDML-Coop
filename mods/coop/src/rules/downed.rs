@@ -233,7 +233,7 @@ impl Dash {
 /// Whether a dashing drone's `target` is the ship (`id`): `droneKamikaze`
 /// falls back to `oPlayer.id` when no `oSolid` is left to dash at.
 fn aims_at_ship(target: &Value, ship: Option<u32>) -> bool {
-    ship.is_some() && id_of(target) == ship
+    ship.is_some() && names(target) == ship
 }
 
 /// Whether a `destroyConstruct` call (`hull` of its `self`, its second
@@ -645,6 +645,7 @@ impl Downed {
         let was = lock(&self.gone).take();
         self.fresh.store(false, Ordering::Relaxed);
         self.rebuild_seen.store(false, Ordering::Relaxed);
+        self.open_depths();
         *lock(&self.dies_obj) = None;
         if let Some(g) = was {
             log::info!(
@@ -697,13 +698,38 @@ impl Downed {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1));
     }
 
+    /// Inside `refreshLoadout`: what is made is the loadout's.
+    #[must_use]
+    pub fn in_refresh(&self) -> bool {
+        self.refresh_depth.load(Ordering::Relaxed) > 0
+    }
+
+    /// Both depths back at zero, returning what they were (refresh, rebuild).
+    pub fn open_depths(&self) -> (u32, u32) {
+        (
+            self.refresh_depth.swap(0, Ordering::Relaxed),
+            self.rebuild_depth.swap(0, Ordering::Relaxed),
+        )
+    }
+
+    /// Where no `refreshLoadout` or `refreshDefenses` is open: closes an open
+    /// depth and makes a skipped rebuild exit now. True when one was open.
+    pub fn close_skipped(&self, call: &Call<'_>) -> bool {
+        let (refresh, rebuild) = self.open_depths();
+        if rebuild > 0 {
+            self.rebuild_depth.store(1, Ordering::Relaxed);
+            self.rebuild_exit(call);
+        }
+        refresh > 0 || rebuild > 0
+    }
+
     /// After `instance_create_depth`/`_layer`: inside `refreshLoadout`, the
     /// new instance's object is one the loadout makes.
     /// While down (outside the game's rebuilds, which [`Self::rebuild_exit`]
     /// covers), an instance of an object that follows the ship marks the
     /// next run tick to apply the rule again.
     pub fn after_create(&self, call: &Call<'_>) {
-        let loadout = self.refresh_depth.load(Ordering::Relaxed) > 0;
+        let loadout = self.in_refresh();
         let gone = lock(&self.gone).is_some();
         let rebuild = self.rebuild_depth.load(Ordering::Relaxed) > 0;
         let down = !rebuild && gone;
@@ -1220,6 +1246,13 @@ fn active(call: &Call<'_>, id: &Value) -> bool {
     found
 }
 
+/// The instance a value names: only a reference does, not a plain number.
+fn names(v: &Value) -> Option<u32> {
+    crate::world::classify::is_instance(v)
+        .then(|| id_of(v))
+        .flatten()
+}
+
 /// An instance's id from its `id` value (a ref or a number).
 fn id_of(v: &Value) -> Option<u32> {
     match v {
@@ -1230,14 +1263,14 @@ fn id_of(v: &Value) -> Option<u32> {
     }
 }
 
-/// The instance `v` names, if any: an instance (by ref or id), or the ship
+/// The instance `v` names, if any: an instance (by reference), or the ship
 /// when it names the ship's object (which has that one instance).
 fn refers(v: &Value, ship_obj: u32, ship_id: u32) -> Option<u32> {
     match v {
         Value::Ref(p) if *p & 0xFFFF_FFFF_0000_0000 == OBJECT_REF_TAG => {
             ((p & 0xFFFF_FFFF) as u32 == ship_obj).then_some(ship_id)
         }
-        other => id_of(other),
+        other => names(other),
     }
 }
 
@@ -1281,6 +1314,27 @@ mod tests {
             break_vars: HashMap::new(),
             kamikaze: None,
         }
+    }
+
+    /// Open depths are back at zero at the run's end and at the frame boundary.
+    #[test]
+    fn rebuild_depths_an_after_never_closed_are_back_at_zero() {
+        let d = unresolved();
+        d.refresh_enter();
+        // `rebuild_enter`'s count (the rest of it needs the game).
+        d.rebuild_depth.fetch_add(1, Ordering::Relaxed);
+        assert!(d.in_refresh());
+        d.end_run();
+        assert!(!d.in_refresh(), "the run's end");
+        assert_eq!(d.rebuild_depth.load(Ordering::Relaxed), 0);
+        d.refresh_enter();
+        d.rebuild_depth.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(d.open_depths(), (1, 1));
+        assert!(!d.in_refresh());
+        assert_eq!(d.open_depths(), (0, 0), "nothing open");
+        d.refresh_enter();
+        d.refresh_exit();
+        assert!(!d.in_refresh());
     }
 
     #[test]
@@ -1418,11 +1472,14 @@ mod tests {
     #[test]
     fn a_dash_at_the_hidden_ship_is_told() {
         let ship = Some(100_123);
-        assert!(aims_at_ship(&Value::Real(100_123.0), ship));
-        assert!(aims_at_ship(&Value::Int(100_123), ship));
-        assert!(!aims_at_ship(&Value::Real(100_456.0), ship), "an enemy");
-        assert!(!aims_at_ship(&Value::Real(100_123.0), None), "no ship");
+        let by_id = |n: u64| Value::Ref(state::INSTANCE_REF_TAG | n);
+        assert!(aims_at_ship(&by_id(100_123), ship));
+        assert!(!aims_at_ship(&by_id(100_456), ship), "an enemy");
+        assert!(!aims_at_ship(&by_id(100_123), None), "no ship");
         assert!(!aims_at_ship(&Value::Undefined, ship));
+        // A number equal to the ship's id is a number, not the ship.
+        assert!(!aims_at_ship(&Value::Real(100_123.0), ship));
+        assert!(!aims_at_ship(&Value::Int(100_123), ship));
     }
 
     #[test]
@@ -1530,7 +1587,11 @@ mod tests {
     fn links_name_instances_and_the_ship_by_its_object() {
         let inst = Value::Ref(state::INSTANCE_REF_TAG | 0x0001_871B);
         assert_eq!(refers(&inst, 603, 100_094), Some(100_123));
-        assert_eq!(refers(&Value::Real(100_094.0), 603, 100_094), Some(100_094));
+        assert_eq!(
+            refers(&Value::Real(100_094.0), 603, 100_094),
+            None,
+            "a number equal to the ship's id is a number"
+        );
         assert_eq!(
             refers(&Value::Ref(OBJECT_REF_TAG | 0x025B), 603, 100_094),
             Some(100_094)

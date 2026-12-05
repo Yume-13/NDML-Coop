@@ -57,6 +57,8 @@ pub mod damage;
 pub mod game;
 pub mod gate;
 pub mod guard;
+mod hook_safety;
+mod hook_safety_glue;
 pub mod ids;
 pub mod link_log;
 pub mod loadout;
@@ -155,6 +157,9 @@ pub(crate) struct Coop {
     pub(crate) label_partners: Vec<PartnerView>,
     /// Draw-call path: the ship blend override and the accent.
     pub(crate) draw_style: Option<(Option<u32>, u32)>,
+    /// This player's ship's place while it is up and drawn: Partner Fade's
+    /// centre.
+    pub(crate) own_place: mirror::fade::ShipPlace,
     /// `global.language`.
     pub(crate) lang: String,
     /// The player's config file (the page saves its choices there).
@@ -162,11 +167,11 @@ pub(crate) struct Coop {
     /// Host messages for the shared world, taken by the next run tick.
     world_inbox: Vec<ndml_net::Message>,
     /// Partner mirror messages, taken by the next run tick.
-    mirror_inbox: Vec<ndml_net::Message>,
+    mirror_inbox: mirror::Inbox,
     /// How the last link went away (for the world's lifecycle).
     world_loss: Option<world::Loss>,
     /// The session rules.
-    pub(crate) rules: rules::Rules,
+    pub(crate) rules: rules::Machine,
     /// The host's enemy multipliers (`SessionSettings`), used while linked to it.
     host_mults: Option<(f32, f32)>,
     /// The host's respawn time (`SessionSettings`), in force in the rules.
@@ -205,22 +210,11 @@ impl Coop {
         let now_ms = ndml_net::time::to_wire_ms(self.net.local_time(now));
         let events: Vec<_> = self.net.events().collect();
         for ev in events {
-            if let Event::Message {
-                msg:
-                    msg @ (ndml_net::Message::MirrorFrame(_)
-                    | ndml_net::Message::MirrorLooks(_)
-                    | ndml_net::Message::MirrorLeaders(_)
-                    | ndml_net::Message::MirrorDraw(_)),
-                ..
-            } = ev
-            {
-                if self.mirror_inbox.len() >= 4096 {
-                    self.mirror_inbox.clear();
-                }
-                self.mirror_inbox.push(msg);
-                continue;
-            }
             let ev = match world::route(ev) {
+                world::Routed::Mirror { from, pose, msg } => {
+                    self.mirror_inbox.push(from, pose, msg);
+                    continue;
+                }
                 world::Routed::World(m) => {
                     self.world_inbox.push(m);
                     continue;
@@ -276,6 +270,8 @@ impl Coop {
             let outs = self.core.handle(ev, now, now_ms);
             net::apply(&self.net, outs);
             if let Some(peer) = run_left {
+                // What is held of the run it left goes.
+                self.mirror_inbox.run_left(peer);
                 self.partner_left_run(peer, now);
             }
             // A newcomer the core turned away (a solo run) never joined.
@@ -787,6 +783,7 @@ fn init(ctx: &ModContext) -> Result<(), Error> {
                     labels,
                 );
                 page.set_wild(settings.wild_mods);
+                page.set_fade(settings.partner_fade, settings.partner_fade_near);
                 page.lan.name_auto = settings.name_alt.is_some();
                 page
             },
@@ -814,12 +811,13 @@ fn init(ctx: &ModContext) -> Result<(), Error> {
             last_partner: String::new(),
             label_partners: Vec::new(),
             draw_style: None,
+            own_place: mirror::fade::ShipPlace::default(),
             lang: "english".into(),
             config_path: ctx.config_dir().join(format!("{}.toml", ctx.name())),
             world_inbox: Vec::new(),
-            mirror_inbox: Vec::new(),
+            mirror_inbox: mirror::Inbox::default(),
             world_loss: None,
-            rules: rules::Rules::new(settings.rules.clone()),
+            rules: rules::Machine::new(settings.rules.clone()),
             host_mults: None,
             host_respawn: None,
             loadout: loadout::Joiner::default(),
@@ -944,8 +942,21 @@ fn register(ctx: &ModContext, shared: &Arc<Shared>) {
         ctx.hook(
             names::DRAW_END_SCORE_CREATE,
             move |call| {
-                rules::glue::end_screen_before(call, &c1);
-                block_leaderboards(call, &c1)
+                // The block first, failing closed, then the end screen's rules,
+                // contained.
+                hook_safety::first_then_contained(
+                    call,
+                    "co-op rules: the end screen's part",
+                    |call| {
+                        hook_safety::fail_closed_with(
+                            call,
+                            "the leaderboard block",
+                            |call| block_leaderboards(call, &c1),
+                            |call| block_leaderboards_again(call, &c1),
+                        )
+                    },
+                    |call| rules::glue::end_screen_before(call, &c1),
+                )
             },
             move |call, saved| restore_leaderboards(call, &c2, saved),
         ),
@@ -955,15 +966,23 @@ fn register(ctx: &ModContext, shared: &Arc<Shared>) {
         hook_or_warn(
             name,
             ctx.hook_before(name, move |call| {
-                // A co-op run, a Start taken while linked (to its run's first
-                // tick), or the host's run settings held.
-                if c.flags.resume_writes_off() {
-                    call.skip_original();
-                    info_once(
-                        name,
-                        &format!("co-op run: skipping {name} (solo resume file kept)"),
-                    );
-                }
+                // Fails closed: a save not made is the lesser harm.
+                hook_safety::fail_closed(
+                    call,
+                    name,
+                    || true,
+                    |call| {
+                        // A co-op run, a Start taken while linked (to its
+                        // run's first tick), or the host's run settings held.
+                        if c.flags.resume_writes_off() {
+                            call.skip_original();
+                            info_once(
+                                name,
+                                &format!("co-op run: skipping {name} (solo resume file kept)"),
+                            );
+                        }
+                    },
+                );
             }),
         );
     }
@@ -1069,6 +1088,7 @@ fn register_menu(ctx: &ModContext, shared: &Arc<Shared>) {
 
 /// The menu tick. It never skips `oMenu_Step_0` (it runs `steam_update()`).
 fn menu_step(call: &mut Call<'_>, s: &Shared) {
+    hook_safety_glue::frame_boundary(call, s);
     let now = Instant::now();
     // The partner's new Ready, or a cue's next notes (`ui::cues`).
     let cue = s.lock().ready_notice.take_cue();
@@ -1083,6 +1103,7 @@ fn menu_step(call: &mut Call<'_>, s: &Shared) {
         let outs = c.core.menu_frame();
         net::apply(&c.net, outs);
         c.world_inbox.clear();
+        c.mirror_inbox.menu_frame();
         c.world_loss = None;
         c.run_events.clear();
         c.run_msgs.reset();
@@ -1094,7 +1115,6 @@ fn menu_step(call: &mut Call<'_>, s: &Shared) {
         s.rules.deactivate();
         s.update_flags(&c);
     }
-    wild_glue::restore_pending(call, s);
     // The run settings: this player's picks back, the host's out.
     loadout_glue::menu_frame(call, s);
     s.world.menu_frame();
@@ -1133,8 +1153,9 @@ fn cpu_times() -> Option<(Duration, Duration)> {
 
 #[allow(clippy::too_many_lines)] // the run step's parts in their order
 fn run_step(call: &mut Call<'_>, s: &Shared) {
-    // A Wild Metamorphosis value put aside (`wild`), before anything reads it.
-    wild_glue::restore_pending(call, s);
+    // Per-call state back at rest (a Wild Metamorphosis value included) before
+    // anything reads it.
+    hook_safety_glue::frame_boundary(call, s);
     let now = Instant::now();
     let Some(me) = call.instance() else { return };
     let paused = num(&me, s.h.pause).is_some_and(|p| p != 0.0);
@@ -1159,6 +1180,7 @@ fn run_step(call: &mut Call<'_>, s: &Shared) {
     let (action, input, slow) = {
         let mut c = s.lock();
         c.pump(now);
+        c.own_place.tick(!(paused || frozen));
         let now_ms = ndml_net::time::to_wire_ms(c.net.local_time(now));
         // The partner's silence, every frame (paused too: keepalives flow).
         let linked = c.core.linked();
@@ -1179,6 +1201,12 @@ fn run_step(call: &mut Call<'_>, s: &Shared) {
         frame.rules_hold = c.rules.holds_game();
         let (outs, action) = c.core.run_frame(&frame, now, now_ms);
         net::apply(&c.net, outs);
+        if c.core.run_first_frame() {
+            // The menus between runs are no frame gap or slow stretch of this
+            // run's.
+            c.link_log.reset();
+            c.slow_log.run_start();
+        }
         c.link_frame(now, stats.as_ref(), steam_counts, silent_for);
         // Running play: a run on screen, not paused, not held or frozen.
         let running = frame.gameplay
@@ -1199,7 +1227,8 @@ fn run_step(call: &mut Call<'_>, s: &Shared) {
             FreezeAction::Unpause => c.rules.note_own(false),
             FreezeAction::None => {}
         }
-        // The honour rule's window (its own lock, never taken with this one).
+        // The honour rule's window: the damage lock, taken inside the session
+        // lock.
         s.world.dmg.set_rtts(&c.partner_rtts());
         (action, world_input(&mut c, run, now, now_ms), slow)
     };
@@ -1242,8 +1271,26 @@ fn run_step(call: &mut Call<'_>, s: &Shared) {
     mirror_step(call, s, now, run);
 }
 
+/// Partner Fade's settings and this player's ship's place while it is up and
+/// drawn.
+fn fade_inputs(c: &Coop) -> (u8, Option<mirror::fade::Reach>, Option<(f64, f64)>) {
+    let set = (
+        c.settings.partner_fade,
+        c.settings.partner_fade_near.then_some(mirror::fade::NEAR),
+    );
+    (set.0, set.1, c.own_place.now())
+}
+
 /// The generic mirror's tick: own player-side instances out, the partner's drawn.
 fn mirror_step(call: &Call<'_>, s: &Shared, now: Instant, run: (usize, Option<u64>)) {
+    let (pct, reach, ship) = fade_inputs(&s.lock());
+    // The camera's height sizes the near fade (the view zooms).
+    let screen_h = if pct > 0 && reach.is_some() {
+        camera_view(call, &s.h.b).map_or(f64::NAN, |v| v.h)
+    } else {
+        f64::NAN
+    };
+    let fade = mirror::fade::FadeView::new(pct, reach, ship, screen_h);
     let (input, inbox) = {
         let mut c = s.lock();
         // A partner who left the run (`RunLeft`) is no partner here.
@@ -1263,8 +1310,9 @@ fn mirror_step(call: &Call<'_>, s: &Shared, now: Instant, run: (usize, Option<u6
             now_ms: ndml_net::time::to_wire_ms(c.net.local_time(now)),
             shown_ms,
             frozen: s.world.was_frozen(),
+            fade,
         };
-        (input, std::mem::take(&mut c.mirror_inbox))
+        (input, c.mirror_inbox.take())
     };
     let msgs = s.mirror.run_step(call, input, inbox, &*s.world);
     if !msgs.is_empty() {
@@ -1478,6 +1526,18 @@ fn run_draw(call: &mut Call<'_>, s: &Shared, saved: ui::glue::Swapped) {
         }
         items
     };
+    paint_run(call, s, saved, items, (gui, end.is_none()));
+}
+
+/// [`run_draw`]'s paint.
+fn paint_run(
+    call: &Call<'_>,
+    s: &Shared,
+    saved: ui::glue::Swapped,
+    items: Vec<render::DrawItem>,
+    (gui, playing): (render::Gui, bool),
+) {
+    let _ = (gui, playing);
     ui::glue::run_paint(call, s, saved, items);
 }
 
@@ -1547,6 +1607,8 @@ fn player_step(call: &mut Call<'_>, s: &Shared) {
     let time_ms = ndml_net::time::to_wire_ms(c.net.local_time(now));
     let outs = c.core.local_ship(&ship, sps, time_ms, now);
     net::apply(&c.net, outs);
+    let shown = ship.visible && !c.core.local_downed();
+    c.own_place.read(x, y, shown);
 }
 
 fn powers_step(call: &mut Call<'_>, s: &Shared) {
@@ -1586,13 +1648,16 @@ fn register_teardown(ctx: &ModContext, shared: &Arc<Shared>) {
     hook_or_warn(
         names::LOG_CLEANUP,
         ctx.hook_before(names::LOG_CLEANUP, move |call| {
-            if TEARDOWN.load(Ordering::Relaxed) && c.flags.save_protect() {
-                call.skip_original();
-                info_once(
-                    names::LOG_CLEANUP,
-                    "teardown: oLog's CleanUp skipped (waveLog already destroyed by destroyDataStructures)",
-                );
-            }
+            let skips = || TEARDOWN.load(Ordering::Relaxed) && c.flags.save_protect();
+            hook_safety::fail_closed(call, names::LOG_CLEANUP, skips, |call| {
+                if skips() {
+                    call.skip_original();
+                    info_once(
+                        names::LOG_CLEANUP,
+                        "teardown: oLog's CleanUp skipped (waveLog already destroyed by destroyDataStructures)",
+                    );
+                }
+            });
         }),
     );
 }
@@ -1667,6 +1732,22 @@ fn block_leaderboards(call: &mut Call<'_>, s: &Shared) -> Option<Value> {
             None
         }
     }
+}
+
+/// The block's closed form: the switch off again while uploads are blocked, and
+/// its old value.
+fn block_leaderboards_again(call: &mut Call<'_>, s: &Shared) -> Option<Value> {
+    if !s.flags.uploads_blocked() {
+        return None;
+    }
+    let (g, var) = (call.global()?, s.h.enable_leaderboards?);
+    let old = g.get_value(var)?;
+    if old.as_f64().is_none_or(|v| v.abs() < f64::EPSILON) {
+        return None;
+    }
+    g.set(var, 0.0).ok()?;
+    log::warn!("co-op run: leaderboard upload skipped by the block's closed form");
+    Some(old)
 }
 
 fn restore_leaderboards(call: &mut Call<'_>, s: &Shared, saved: Option<Value>) {

@@ -30,8 +30,13 @@
 //!   The host answers every claim within [`REFUSE_AFTER_FRAMES`] (`Despawn`
 //!   or `KillRefused`); a copy refused at 0 is not claimed again until the
 //!   host's hull rises.
-//! * [`HostDamage`]: the host's ledger and kill verdicts.
+//! * [`HostDamage`]: the host's ledger and kill verdicts, the set-up rule among
+//!   them.
+//! * [`cause`] and [`status_cause`]: which local changes are the joining
+//!   player's.
 //! * [`audit`]: an independent count of every hull write (off).
+//! * [`sites`]: the hull writers the brackets wrap. [`scope`]: what each
+//!   bracket reads. [`nest`]: the nesting the brackets share.
 //! * [`glue`]: hooks and game calls.
 
 #![forbid(unsafe_code)]
@@ -40,12 +45,17 @@ pub mod audit;
 pub mod cause;
 pub mod fx;
 pub mod glue;
+pub mod nest;
+pub mod scope;
+pub mod sites;
 pub mod status_cause;
 
 use std::collections::HashMap;
 
 use ndml_net::damage::{EPS, Ledger, Reporter};
 use ndml_net::msg::{DamageReport, DespawnCause, Message, NetId, PeerId, hull_frac_carry};
+
+use crate::ids::InstKey;
 
 /// A copy at `hull <= 0` for this many frames (the host's with hull) is
 /// "stuck" on the client.
@@ -75,7 +85,7 @@ const UNMADE_KEEP_FRAMES: u64 = 600;
 const RESYNC_WAIT_FRAMES: u64 = 120;
 
 /// A copy held back after a resync stays held this many frames after the
-/// host confirmed its kill (past the world's `DIE_WAIT_FRAMES`, 120).
+/// host confirmed its kill (past the world's `DIE_WAIT_FRAMES`).
 const HELD_AFTER_CONFIRM_FRAMES: u64 = 180;
 
 /// A refused claim's copy that leaves this many frames or less after the
@@ -317,7 +327,9 @@ impl ClientDamage {
     }
 
     /// Start a frame. Returns the claims given up this frame (dead here or
-    /// still dying here: either way the host never answered).
+    /// still dying here: either way the host never answered). A given-up claim
+    /// ends and its total stays, so damage the host has not applied goes out
+    /// again.
     pub fn begin_frame(&mut self) -> Vec<NetId> {
         self.frame += 1;
         let frame = self.frame;
@@ -347,14 +359,10 @@ impl ClientDamage {
             .filter(|(_, d)| frame.saturating_sub(d.since) >= ANSWER_FRAMES)
             .map(|(&n, _)| n)
             .collect();
-        for n in &dying {
-            // Back to the host's view; its claim is over.
-            self.dying.remove(n);
-            self.rep.unclaim(*n);
-        }
+        self.dying.retain(|n, _| !dying.contains(n));
         late.extend(dying);
         for n in &late {
-            self.rep.forget(*n);
+            self.rep.unclaim(*n);
             self.held.remove(n);
             self.counts.unanswered += 1;
         }
@@ -943,6 +951,9 @@ pub struct HostCounts {
     /// counts, and those it never does ([`repair_counts`]).
     pub repairs_counted: u64,
     pub repairs_uncounted: u64,
+    /// Confirmed kills written back over the enemy's own set-up
+    /// ([`HostDamage::written_over`]).
+    pub set_up_kept: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -989,8 +1000,18 @@ pub struct HostDamage {
     repairs: HashMap<NetId, Vec<Repair>>,
     /// An honoured claim's rest, for its read-back ([`Self::applied`]).
     honoured_rest: HashMap<NetId, f64>,
+    /// Confirmed claims on enemies in their set-up ([`Self::guard`]).
+    set_up: HashMap<NetId, SetUpGuard>,
     frame: u64,
     counts: HostCounts,
+}
+
+/// A confirmed claim on an enemy in its set-up: its instance (address and id),
+/// and the hull the claim left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SetUpGuard {
+    at: InstKey,
+    left: f64,
 }
 
 /// A repair the host saw: frame, amount, whether the rule counts it.
@@ -1032,7 +1053,8 @@ pub const HONOUR_REPAIR_SHARE: f64 = 0.25;
 
 /// Frames after an enemy's first tick here in which no repair counts: its
 /// set-up (`scaleEnemyStats`, rarity, the spawner's multipliers) is not a
-/// repair, and a healer can reach it then.
+/// repair, and a healer can reach it then. Also the set-up rule's window
+/// ([`HostDamage::guard`]).
 pub const HONOUR_SETTLE_FRAMES: u64 = 30;
 
 /// Whether one repair of `amount` on an enemy of `hull_max` counts toward
@@ -1191,6 +1213,23 @@ impl HostDamage {
         })
     }
 
+    /// [`Self::on_report`] for the entries whose enemy the world tracks. An
+    /// entry for an id it no longer tracks is dropped (counted as missing) and
+    /// opens no account.
+    pub fn on_report_of(
+        &mut self,
+        r: &DamageReport,
+        tracked: &dyn Fn(NetId) -> bool,
+    ) -> Vec<Apply> {
+        let (known, gone): (Vec<_>, Vec<_>) =
+            r.entries.iter().copied().partition(|e| tracked(e.net_id));
+        self.counts.missing += gone.len() as u64;
+        self.on_report(&DamageReport {
+            by: r.by,
+            entries: known,
+        })
+    }
+
     /// The glue applied `a`: hull read before and after (`None`: the enemy
     /// is gone here), its max hull and object.
     pub fn applied(&mut self, a: &Apply, read: Option<(f64, f64)>, hull_max: f32, object: u16) {
@@ -1258,6 +1297,51 @@ impl HostDamage {
         self.pending.get(&net_id).map(|(p, _, _)| *p)
     }
 
+    /// Whether `net_id` is in its set-up ([`HONOUR_SETTLE_FRAMES`] frames from
+    /// its first tick).
+    #[must_use]
+    pub fn in_set_up(&self, net_id: NetId) -> bool {
+        self.born
+            .get(&net_id)
+            .is_some_and(|b| self.frame.saturating_sub(*b) < HONOUR_SETTLE_FRAMES)
+    }
+
+    /// The set-up rule: while a confirmed claim that left `net_id` (instance
+    /// `at`) at `left` is open and the enemy in its set-up, its own raises of
+    /// its hull are written back.
+    pub fn guard(&mut self, net_id: NetId, at: InstKey, left: f64) {
+        if left <= 0.0 && self.pending.contains_key(&net_id) && self.in_set_up(net_id) {
+            self.set_up.insert(net_id, SetUpGuard { at, left });
+        }
+    }
+
+    /// The guarded enemy at `addr` if its id matches (`id` is asked only on an
+    /// address match).
+    #[must_use]
+    pub fn guarded_at(&self, addr: usize, id: impl FnOnce() -> Option<i64>) -> Option<NetId> {
+        let (net_id, stamp) = self
+            .set_up
+            .iter()
+            .find_map(|(&n, g)| (g.at.addr == addr).then_some((n, g.at.stamp)))?;
+        (id()? == stamp).then_some(net_id)
+    }
+
+    /// How many enemies are guarded ([`Self::guard`]).
+    #[must_use]
+    pub fn guards(&self) -> usize {
+        self.set_up.len()
+    }
+
+    /// The hull to write back after guarded `net_id`'s own code took it from
+    /// `before` to `after`: `before`, when the call raised it above 0 from what
+    /// the claim left.
+    pub fn written_over(&mut self, net_id: NetId, before: f64, after: f64) -> Option<f64> {
+        let g = self.set_up.get(&net_id)?;
+        let kept = after > 0.0 && before <= 0.0 && (before - g.left).abs() <= f64::from(EPS);
+        self.counts.set_up_kept += u64::from(kept);
+        kept.then_some(before)
+    }
+
     fn refused(&mut self, net_id: NetId, hull: f64) {
         let object = self.objects.get(&net_id).copied().unwrap_or(0);
         if hull <= 0.0 {
@@ -1288,6 +1372,7 @@ impl HostDamage {
         let mut out = Vec::new();
         for (n, p, c) in due {
             self.pending.remove(&n);
+            self.set_up.remove(&n);
             if let Some(h) = hull_of(n) {
                 self.counts.refused += 1;
                 self.counts.refused_late += 1;
@@ -1299,10 +1384,16 @@ impl HostDamage {
     }
 
     /// Acks for this frame (`hull_of`: an enemy's hull now). `running`: the
-    /// world runs; the stuck watch's clock counts only those frames.
+    /// world runs; the stuck watch's and the set-up's clocks count only those
+    /// frames.
     pub fn acks(&mut self, hull_of: impl Fn(NetId) -> Option<f32>, running: bool) -> Vec<Message> {
         if running {
             self.frame += 1;
+            let (born, frame) = (&self.born, self.frame);
+            self.set_up.retain(|n, _| {
+                born.get(n)
+                    .is_some_and(|b| frame.saturating_sub(*b) < HONOUR_SETTLE_FRAMES)
+            });
         }
         self.ledger.acks(hull_of)
     }
@@ -1347,6 +1438,7 @@ impl HostDamage {
         self.born.remove(&net_id);
         self.repairs.remove(&net_id);
         self.honoured_rest.remove(&net_id);
+        self.set_up.remove(&net_id);
         if let Some((at, object)) = self.refused_at.remove(&net_id)
             && killed
             && self.frame.saturating_sub(at) <= REFUSED_KILLED_FRAMES
@@ -1393,6 +1485,7 @@ impl HostDamage {
         self.born.clear();
         self.repairs.clear();
         self.honoured_rest.clear();
+        self.set_up.clear();
     }
 }
 
@@ -1403,12 +1496,54 @@ mod tests {
 
     const ME: PeerId = PeerId(1);
 
+    // A confirmed kill's hold outlasts the world's wait for the copy's death.
+    const _: () = assert!(HELD_AFTER_CONFIRM_FRAMES > crate::world::client::DIE_WAIT_FRAMES);
+
     /// Every status tick is a bracketed hull writer.
     #[test]
     fn status_sites_are_hull_writers() {
-        for s in super::glue::STATUS_SITES {
-            assert!(super::glue::AUDIT_SITES.contains(s), "{s}");
+        for s in super::sites::STATUS_SITES {
+            assert!(super::sites::AUDIT_SITES.contains(s), "{s}");
         }
+    }
+
+    /// Every site whose brackets read every `oSolid` is a bracketed hull
+    /// writer.
+    #[test]
+    fn elsewhere_sites_are_hull_writers() {
+        for s in super::sites::ELSEWHERE_SITES {
+            assert!(super::sites::AUDIT_SITES.contains(s), "{s}");
+        }
+    }
+
+    /// A bracket that could not be hooked turns co-op runs off with a short
+    /// reason.
+    #[test]
+    fn a_bracket_that_did_not_register_turns_coop_runs_off() {
+        use super::sites::{AUDIT_SITES, lost_brackets};
+        assert_eq!(lost_brackets(&[]), None);
+        let other = ["gml_Script_notABracket".to_owned()];
+        assert_eq!(lost_brackets(&other), None);
+        let one = ["gml_Script_degenerations".to_owned()];
+        let why = lost_brackets(&one).expect("a lost bracket");
+        assert!(
+            why.starts_with(&format!(
+                "1 of the {} shared damage brackets",
+                AUDIT_SITES.len()
+            )) && why.contains("(gml_Script_degenerations)"),
+            "{why}"
+        );
+        assert_eq!(crate::loadout::run_safety(&one), Some(why));
+        // Every bracket lost: the reason stays short, and `run_safety` carries
+        // it.
+        let all: Vec<String> = AUDIT_SITES.iter().map(|s| (*s).to_owned()).collect();
+        let brackets = lost_brackets(&all).expect("every bracket lost");
+        assert!(
+            brackets.contains(" and others)") && brackets.len() < 300,
+            "{brackets}"
+        );
+        let why = crate::loadout::run_safety(&all).expect("every bracket lost");
+        assert!(why.contains(&brackets), "{why}");
     }
 
     fn ack(net_id: NetId, applied: f32, hull: f32, frame: u32) -> Message {
@@ -2108,6 +2243,35 @@ mod tests {
     }
 
     #[test]
+    fn a_given_up_claim_keeps_the_total() {
+        let mut c = ClientDamage::new();
+        let _ = c.begin_frame();
+        let _ = c.tick(5, 50, 100.0, Some(100.0));
+        let _ = c.begin_frame();
+        let _ = c.tick(5, 50, 100.0, Some(40.0));
+        let _ = c.take_reports(ME);
+        c.on_message(ME, &ack(5, 60.0, 40.0, 2));
+        let _ = c.begin_frame();
+        assert!(c.tick(5, 50, 40.0, Some(0.0)).dying);
+        let _ = c.take_reports(ME);
+        let mut given_up = Vec::new();
+        for _ in 0..ANSWER_FRAMES {
+            given_up.extend(c.begin_frame());
+        }
+        assert_eq!(given_up, vec![5]);
+        // A hit of 10: the report says 110, and the view at or below 0 claims
+        // again.
+        assert!(c.tick(5, 50, 40.0, Some(-10.0)).dying);
+        let reports = c.take_reports(ME);
+        let total = reports.iter().find_map(|m| match m {
+            Message::DamageReport(r) => r.entries.first().map(|e| e.total),
+            _ => None,
+        });
+        assert!(total.is_some_and(|t| (t - 110.0).abs() < 1e-3), "{total:?}");
+        assert_eq!(claims_in(&reports), vec![(5, 2)]);
+    }
+
+    #[test]
     fn the_view_follows_the_hosts_acks() {
         let mut c = ClientDamage::new();
         let _ = c.begin_frame();
@@ -2171,6 +2335,39 @@ mod tests {
         });
         h.applied(&a[0], Some((8.0, 3.0)), 8.0, 7);
         assert_eq!(h.judge(&a[0], Some(3.0)), Verdict::Refuse);
+    }
+
+    #[test]
+    fn a_late_report_for_a_gone_enemy_opens_no_account() {
+        let mut h = HostDamage::new();
+        let entry = |total: f32, claim: u16| DamageReport {
+            by: ME,
+            entries: vec![DamageEntry {
+                net_id: 9,
+                total,
+                claim,
+            }],
+        };
+        let a = h.on_report_of(&entry(60.0, 1), &|_| true);
+        h.applied(&a[0], Some((50.0, -10.0)), 100.0, 7);
+        assert_eq!(h.judge(&a[0], Some(-10.0)), Verdict::Confirm);
+        h.gone(9, true, true);
+        // The shooter's resend, before the despawn reached it: dropped.
+        assert!(h.on_report_of(&entry(60.0, 1), &|_| false).is_empty());
+        assert_eq!(h.counts().missing, 1);
+        assert!(h.acks(|_| None, true).is_empty(), "no account to ack");
+        let a = h.on_report_of(&entry(10.0, 1), &|_| true);
+        assert!(a.len() == 1 && (a[0].delta - 10.0).abs() < 1e-6 && a[0].claim == 1);
+        h.applied(&a[0], Some((80.0, 70.0)), 80.0, 7);
+        let acks = h.acks(|_| Some(70.0), true);
+        let acked: Vec<f32> = acks
+            .iter()
+            .flat_map(|m| match m {
+                Message::DamageAck(a) => a.entries.iter().map(|e| e.applied).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(acked, vec![10.0]);
     }
 
     #[test]
@@ -2769,5 +2966,100 @@ mod tests {
         assert_eq!(h.repairs_seen(2, W), RepairsSeen::default());
         assert!(repair_counts(25.0, 100.0) && !repair_counts(25.0, 99.0));
         assert!(!repair_counts(25.5, 1000.0) && !repair_counts(0.0, 1000.0));
+    }
+
+    /// A small box's instance.
+    const BOX: InstKey = InstKey {
+        addr: 0xb0,
+        stamp: 100_017,
+    };
+
+    /// The guarded enemy that the instance `id` at the box's address is.
+    fn at_box(h: &HostDamage, id: i64) -> Option<NetId> {
+        h.guarded_at(BOX.addr, || Some(id))
+    }
+
+    /// A small box in its set-up, taken from 40 to -15 by a confirmed claim.
+    fn box_kill_confirmed() -> (HostDamage, Apply) {
+        let kill = Apply {
+            net_id: 5,
+            ..JOINING_KILL
+        };
+        let mut h = HostDamage::new();
+        let _ = h.watch(5, 40.0);
+        frames(&mut h, 12);
+        h.applied(&kill, Some((40.0, -15.0)), 25.0, 301);
+        assert_eq!(h.judge(&kill, Some(-15.0)), Verdict::Confirm);
+        (h, kill)
+    }
+
+    #[test]
+    fn a_set_up_that_writes_over_a_confirmed_kill_is_written_back() {
+        let (mut h, _) = box_kill_confirmed();
+        assert!(h.in_set_up(5));
+        h.guard(5, BOX, -15.0);
+        assert_eq!((h.guards(), at_box(&h, BOX.stamp)), (1, Some(5)));
+        // Its set-up writes hull 25: written back to the hull the kill left.
+        assert_eq!(h.written_over(5, -15.0, 25.0), Some(-15.0));
+        // A host hit since the confirm is the host's to settle.
+        assert_eq!(h.written_over(5, -25.0, 25.0), None);
+        assert_eq!(h.written_over(5, -15.0, -10.0), None);
+        assert_eq!(h.counts().set_up_kept, 1);
+        h.gone(5, true, true);
+        assert_eq!((h.guards(), at_box(&h, BOX.stamp)), (0, None));
+        assert_eq!(h.written_over(5, -15.0, 25.0), None);
+    }
+
+    /// A new instance at a guarded enemy's freed address is not the guarded
+    /// enemy.
+    #[test]
+    fn an_instance_at_a_guarded_address_with_another_id_is_left_alone() {
+        let (mut h, _) = box_kill_confirmed();
+        h.guard(5, BOX, 0.0);
+        assert_eq!(at_box(&h, BOX.stamp + 1), None);
+        assert_eq!(h.guarded_at(BOX.addr, || None), None);
+        // The id is asked only when the address is a guarded one.
+        let mut asked = false;
+        assert_eq!(
+            h.guarded_at(BOX.addr + 8, || {
+                asked = true;
+                Some(BOX.stamp)
+            }),
+            None
+        );
+        assert!(!asked);
+        assert_eq!(at_box(&h, BOX.stamp), Some(5));
+    }
+
+    #[test]
+    fn only_a_confirmed_claim_in_the_set_up_is_guarded_and_only_then() {
+        // No claim confirmed: nothing to keep.
+        let mut h = HostDamage::new();
+        let _ = h.watch(5, 40.0);
+        h.guard(5, BOX, -15.0);
+        assert_eq!(h.guards(), 0);
+        // The set-up ends: so does the guard, and a later raise is the game's.
+        let (mut h, _) = box_kill_confirmed();
+        h.guard(5, BOX, -15.0);
+        frames(&mut h, HONOUR_SETTLE_FRAMES - 12 - 1);
+        assert_eq!(h.guards(), 1);
+        frames(&mut h, 1);
+        assert!(!h.in_set_up(5));
+        assert_eq!(h.guards(), 0);
+        assert_eq!(h.written_over(5, -15.0, 25.0), None);
+        h.guard(5, BOX, -15.0);
+        assert_eq!(h.guards(), 0);
+        // Never seen ticking here: no set-up known, none.
+        let six = Apply {
+            net_id: 6,
+            ..JOINING_KILL
+        };
+        assert_eq!(h.judge(&six, Some(-1.0)), Verdict::Confirm);
+        h.guard(6, BOX, -1.0);
+        assert_eq!(h.guards(), 0);
+        let (mut h, _) = box_kill_confirmed();
+        h.guard(5, BOX, -15.0);
+        h.clear();
+        assert_eq!(h.guards(), 0);
     }
 }

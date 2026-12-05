@@ -24,12 +24,12 @@
 //! puppets of host enemies, their interpolation tracks, and the spawns and
 //! despawns still to carry out. Puppets keep their own AI, animation and
 //! collisions; each tick writes the host's interpolated pose and hull. Parts a
-//! puppet builds while it is created belong to it and die with it; other
-//! ticking `oSolid` instances are strays the glue removes. A resync drops
-//! every puppet and rebuilds the world under the host's net ids. A copy of an
-//! enemy that emerges from the background goes in the frame what it turned
-//! into is born here, and never ends its emerge on its own
-//! ([`super::emerge`]).
+//! puppet's Create event makes belong to it and die with it. What its set-up
+//! or a part makes is scratch and is removed. Other ticking `oSolid`
+//! instances are strays the glue removes. A resync drops every puppet and
+//! rebuilds the world under the host's net ids. A copy of an enemy that
+//! emerges from the background goes in the frame what it turned into is born
+//! here, and never ends its emerge on its own ([`super::emerge`]).
 
 #![forbid(unsafe_code)]
 
@@ -752,6 +752,14 @@ impl ClientWorld {
     pub fn waited(&self, net_id: NetId) -> Option<u64> {
         self.known_since(net_id)
             .map(|s| self.frame.saturating_sub(s))
+    }
+
+    /// Whether `net_id`'s states have somewhere to go: known and not skipped.
+    #[must_use]
+    pub fn takes_states(&self, net_id: NetId) -> bool {
+        self.entries
+            .get(&net_id)
+            .is_some_and(|e| e.state != State::Skipped)
     }
 
     /// Whether `net_id` waits to be made (known, not live, not skipped).

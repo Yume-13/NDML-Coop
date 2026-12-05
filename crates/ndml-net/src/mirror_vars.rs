@@ -61,8 +61,13 @@ fn check_of(items: &[StateValue]) -> u8 {
     array_hash(items).to_le_bytes()[0]
 }
 
+/// The encoded size of `v`, computed in a stack buffer when it fits one.
 fn encoded_len<T: Serialize + ?Sized>(v: &T) -> usize {
-    postcard::to_allocvec(v).map_or(usize::MAX, |b| b.len())
+    let mut buf = [0u8; 1024];
+    match postcard::to_slice(v, &mut buf) {
+        Ok(b) => b.len(),
+        Err(_) => postcard::to_allocvec(v).map_or(usize::MAX, |b| b.len()),
+    }
 }
 
 impl ArrayEdit {
@@ -83,10 +88,16 @@ impl ArrayEdit {
                 continue;
             }
             let kept = (old.len() - drop).min(new.len() - head);
+            // The shift's cost before any element is compared: skip it if that
+            // is no cheaper.
+            let least = head + (new.len() - head - kept);
+            if best.is_some_and(|(c, _, _)| least >= c) {
+                continue;
+            }
             let changed = (0..kept)
                 .filter(|&i| old[drop + i] != new[head + i])
                 .count();
-            let cost = head + changed + (new.len() - head - kept);
+            let cost = least + changed;
             if best.is_none_or(|(c, _, _)| cost < c) {
                 best = Some((cost, drop, head));
             }
@@ -268,6 +279,78 @@ mod tests {
     }
 
     #[test]
+    fn the_edit_search_picks_the_shift_a_full_search_picks() {
+        // Every shift compared in full, in the search's order, the first of the
+        // cheapest kept.
+        let full = |old: &[StateValue], new: &[StateValue]| {
+            let mut best: Option<(usize, usize, usize)> = None;
+            let shifts = std::iter::once(0i64).chain((1..=16).flat_map(|s| [s, -s]));
+            for shift in shifts {
+                let drop = usize::try_from(shift.max(0)).unwrap();
+                let head = usize::try_from((-shift).max(0)).unwrap();
+                if drop > old.len() || head > new.len() {
+                    continue;
+                }
+                let kept = (old.len() - drop).min(new.len() - head);
+                let changed = (0..kept)
+                    .filter(|&i| old[drop + i] != new[head + i])
+                    .count();
+                let cost = head + changed + (new.len() - head - kept);
+                if best.is_none_or(|(c, _, _)| cost < c) {
+                    best = Some((cost, drop, head));
+                }
+            }
+            best.map(|(_, drop, head)| (drop, head))
+        };
+        // Short arrays of few values, each changed by shifts, appends or
+        // patches.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut compared = 0;
+        for _ in 0..4000 {
+            let len = next(24) as usize;
+            let old: Vec<StateValue> = (0..len)
+                .map(|_| StateValue::Real(u8::try_from(next(4)).map_or(0.0, f64::from)))
+                .collect();
+            let mut new = old.clone();
+            for _ in 0..next(4) {
+                match next(5) {
+                    0 if !new.is_empty() => {
+                        new.remove(0);
+                    }
+                    1 => new.insert(
+                        0,
+                        StateValue::Real(u8::try_from(next(4)).map_or(0.0, f64::from)),
+                    ),
+                    2 => new.push(StateValue::Real(
+                        u8::try_from(next(4)).map_or(0.0, f64::from),
+                    )),
+                    3 if !new.is_empty() => {
+                        let i = next(new.len() as u64) as usize;
+                        new[i] = StateValue::Real(u8::try_from(next(4)).map_or(0.0, f64::from));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(e) = ArrayEdit::between(0, &old, &new) {
+                assert_eq!(
+                    Some((usize::from(e.drop), e.head.len())),
+                    full(&old, &new),
+                    "{old:?} to {new:?}"
+                );
+                assert_eq!(e.apply(&old).unwrap(), new);
+                compared += 1;
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+    }
+
+    #[test]
     fn an_array_grown_at_either_end_goes_as_its_edit() {
         // A trail kept newest first: a node in front, two nodes moved.
         let old = reals(&[155.0, 112.5, 67.5, 22.75, -21.5]);
@@ -359,5 +442,113 @@ mod tests {
             assert_eq!(Message::decode(&m.encode().unwrap()).unwrap(), m);
             assert_eq!(m.stream(), None);
         }
+    }
+
+    /// Traffic of `n` trail-like keys (a colour, a width, two point arrays that
+    /// shift each tick): the first tick, then the next `FULL_EVERY` ticks
+    /// together.
+    fn draw_traffic(n: u16) -> DrawTraffic {
+        let mut s = DrawSender::default();
+        let read = |t: u16| -> Vec<(u16, Vec<Option<StateValue>>)> {
+            (0..n)
+                .map(|k| {
+                    let pts = |axis: f64| {
+                        let p: Vec<f64> = (t..t + 10)
+                            .map(|i| f64::from(i) * 3.25 + f64::from(k % 30) * axis)
+                            .collect();
+                        Some(StateValue::Array(reals(&p)))
+                    };
+                    (
+                        1000 + k,
+                        vec![
+                            Some(StateValue::Real(16_744_576.0)),
+                            Some(StateValue::Real(2.5)),
+                            pts(1.5),
+                            pts(-0.75),
+                        ],
+                    )
+                })
+                .collect()
+        };
+        let size = |parts: &[MirrorDraw]| -> (usize, usize) {
+            let b: Vec<usize> = parts
+                .iter()
+                .map(|p| {
+                    Message::MirrorDraw(p.clone())
+                        .encode()
+                        .map_or(usize::MAX / 64, |e| e.len())
+                })
+                .collect();
+            assert!(b.iter().all(|&l| l <= crate::packet::MAX_MESSAGE), "{b:?}");
+            (b.iter().sum(), b.len())
+        };
+        let (first, first_parts) = size(&s.tick(PeerId(1), 16, read(0)));
+        let (mut steady, mut steady_parts) = (0, 0);
+        for t in 1..=u16::try_from(FULL_EVERY).unwrap_or(30) {
+            let (b, p) = size(&s.tick(PeerId(1), 16 + 33 * u32::from(t), read(t)));
+            steady += b;
+            steady_parts += p;
+        }
+        DrawTraffic {
+            first,
+            first_parts,
+            after: steady,
+            after_parts: steady_parts,
+        }
+    }
+
+    /// Bytes and datagrams of a first tick and of the `FULL_EVERY` ticks after
+    /// it.
+    struct DrawTraffic {
+        first: usize,
+        first_parts: usize,
+        after: usize,
+        after_parts: usize,
+    }
+
+    /// 300 draw keys take ten times the bytes of 30 and only the datagrams
+    /// those bytes need. A tick after the first costs a key under a third of
+    /// its full set.
+    #[test]
+    fn draw_values_grow_with_their_keys_no_faster() {
+        let small = draw_traffic(30);
+        let large = draw_traffic(300);
+        let linear = |a: usize, b: usize| 19 * a <= 2 * b && 2 * b <= 21 * a;
+        assert!(
+            linear(small.first, large.first),
+            "first tick: {} and {} bytes",
+            small.first,
+            large.first
+        );
+        assert!(
+            linear(small.after, large.after),
+            "the ticks after: {} and {} bytes",
+            small.after,
+            large.after
+        );
+        // Every part of a tick but the last goes out full.
+        let need =
+            |bytes: usize, ticks: usize| bytes.div_ceil(crate::packet::MAX_MESSAGE - 64) + ticks;
+        for (what, t) in [("30 keys", &small), ("300 keys", &large)] {
+            assert!(
+                t.first_parts <= need(t.first, 1),
+                "first tick, {what}: {} parts for {} bytes",
+                t.first_parts,
+                t.first
+            );
+            assert!(
+                t.after_parts <= need(t.after, 30),
+                "the ticks after, {what}: {} parts for {} bytes",
+                t.after_parts,
+                t.after
+            );
+        }
+        let ticks = usize::try_from(FULL_EVERY).unwrap_or(30);
+        assert!(
+            3 * large.after < large.first * ticks,
+            "{} bytes first, {} over {ticks} ticks",
+            large.first,
+            large.after
+        );
     }
 }

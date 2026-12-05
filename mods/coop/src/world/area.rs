@@ -37,7 +37,7 @@
 
 #![forbid(unsafe_code)]
 
-use ndml_net::msg::{AreaCenter, AreaState};
+use ndml_net::msg::{AreaCenter, AreaState, Message, PeerId};
 
 /// The script.
 pub const APPLY_TEMPORAL: &str = "gml_Script_applyTemporal";
@@ -69,9 +69,8 @@ pub enum Writes {
     Look(&'static str),
 }
 
-/// Every function the ship's, riders', shields' and `oPowers`' Steps reach
-/// (four calls deep) that writes the instance a `with` block runs on, and
-/// what it writes.
+/// Every function the ship's, riders', shields' and `oPowers`' Steps call
+/// that writes the instance a `with` block runs on, and what it writes.
 ///
 /// The basis of every `Own` row: on either game the partner's things are
 /// inert `oPlayerAttack` instances (`crate::mirror`, `crate::render`), so a
@@ -488,6 +487,9 @@ pub const RESEND_FRAMES: u64 = 10;
 pub const CENTERS_EVERY: u64 = 3;
 /// The host forgets a partner's state older than this (frames).
 pub const EXPIRE_FRAMES: u64 = 45;
+/// A part at most this far behind a peer's newest (ms of its clock) is a late
+/// part and is dropped. Further behind, the sender's clock started again.
+pub const STALE_MS: u32 = 2_000;
 
 /// A hash of [`VALUES`] (both sides must use the same list).
 #[must_use]
@@ -549,6 +551,28 @@ impl Seen {
             released,
         }
     }
+}
+
+/// A watched `applyTemporal` call as this player's own (ship, turret or rider).
+/// `None` for a call made as `oPlayerAttack`: the mod's own calls and proxies.
+#[must_use]
+pub fn temporal_call(
+    x: f64,
+    y: f64,
+    obj: Option<u32>,
+    player: u32,
+    turret: Option<u32>,
+    avatar: Option<u32>,
+) -> Option<Seen> {
+    if obj.is_some() && obj == avatar {
+        return None;
+    }
+    Some(Seen::temporal(
+        x,
+        y,
+        obj == Some(player),
+        obj.is_some() && obj == turret,
+    ))
 }
 
 /// The centres of the calls watched since the last tick, from the ship at
@@ -643,6 +667,21 @@ impl AreaSend {
     }
 }
 
+/// The messages that carry one state, in parts that each fit a datagram
+/// ([`AreaState::split`]).
+#[must_use]
+pub fn messages(
+    peer: PeerId,
+    time_ms: u32,
+    values: &[f32],
+    centers: &[AreaCenter],
+) -> Vec<Message> {
+    AreaState::split(peer, time_ms, names_hash(), values, centers)
+        .into_iter()
+        .map(Message::AreaState)
+        .collect()
+}
+
 fn same(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len()
         && a.iter()
@@ -650,37 +689,57 @@ fn same(a: &[f32], b: &[f32]) -> bool {
             .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
 }
 
-/// Host: the newest state of each partner.
+/// Host: the newest state of each partner, part by part. The parts may
+/// arrive in any order.
 #[derive(Debug, Default)]
 pub struct AreaRecv {
     states: Vec<(AreaState, u64)>,
+    /// Each peer's newest state time seen (ms, the sender's clock).
+    newest: Vec<(PeerId, u32)>,
 }
 
 impl AreaRecv {
-    /// Keep the newest state per peer (one with another value list is
-    /// ignored).
+    /// Keep the newest of each part per peer. A state in fewer parts ends the
+    /// rest. Another value list, a part past its count or a late part
+    /// ([`STALE_MS`]) is ignored.
     pub fn take(&mut self, s: AreaState, frame: u64) {
-        if s.names != names_hash() || s.values.len() != VALUES.len() {
+        if s.names != names_hash() || s.values.len() != VALUES.len() || s.part >= s.parts {
             return;
         }
-        self.states.retain(|(o, _)| o.peer != s.peer);
+        match self.newest.iter_mut().find(|(p, _)| *p == s.peer) {
+            Some((_, t)) => {
+                let behind = t.wrapping_sub(s.time_ms);
+                if behind > 0 && behind <= STALE_MS {
+                    return;
+                }
+                *t = s.time_ms;
+            }
+            None => self.newest.push((s.peer, s.time_ms)),
+        }
+        self.states
+            .retain(|(o, _)| o.peer != s.peer || (o.part != s.part && o.part < s.parts));
         self.states.push((s, frame));
     }
 
-    /// The states that act this frame (older ones forgotten).
+    /// The states that act this frame (older ones forgotten), each peer's parts
+    /// in order.
     pub fn live(&mut self, frame: u64) -> Vec<AreaState> {
         self.states
             .retain(|(_, at)| frame.saturating_sub(*at) <= EXPIRE_FRAMES);
-        self.states
+        let mut out: Vec<AreaState> = self
+            .states
             .iter()
             .filter(|(s, _)| !s.centers.is_empty())
             .map(|(s, _)| s.clone())
-            .collect()
+            .collect();
+        out.sort_by_key(|s| (s.peer.0, s.part));
+        out
     }
 
     /// Forget every state.
     pub fn clear(&mut self) {
         self.states.clear();
+        self.newest.clear();
     }
 }
 
@@ -786,6 +845,152 @@ mod tests {
         assert!(centers(&s, ship, None, false).is_empty());
     }
 
+    /// With both players' Temporal shields on, each game sends back only its
+    /// own ship's centre, not the partner's slow it makes round the avatar.
+    #[test]
+    fn a_partners_slow_made_here_is_not_sent_back_as_this_players_own() {
+        const PLAYER: u32 = 10;
+        const AVATAR: u32 = 20;
+        let watch =
+            |x: f64, y: f64, obj: u32| temporal_call(x, y, Some(obj), PLAYER, None, Some(AVATAR));
+        let mut send = [AreaSend::default(), AreaSend::default()];
+        let mut recv = [AreaRecv::default(), AreaRecv::default()];
+        let mut last_count = [0usize; 2];
+        // Each ship at its own origin, the partner's avatar 500 px right.
+        for frame in 1..=300u64 {
+            for me in 0..2usize {
+                let mut seen: Vec<Seen> = Vec::new();
+                for s in recv[me].live(frame) {
+                    for c in &s.centers {
+                        let (x, y) = (500.0 + f64::from(c.dx), f64::from(c.dy));
+                        seen.extend(watch(x, y, AVATAR));
+                    }
+                }
+                seen.extend(watch(0.0, 0.0, PLAYER));
+                let c = centers(&seen, Some((0.0, 0.0)), None, true);
+                if let Some((values, centers)) = send[me].due(vals(), c, frame) {
+                    last_count[me] = centers.len();
+                    let peer = PeerId(u8::try_from(me).unwrap());
+                    for m in messages(peer, 0, &values, &centers) {
+                        let Message::AreaState(s) = m else {
+                            panic!("an area state")
+                        };
+                        recv[1 - me].take(s, frame);
+                    }
+                }
+            }
+        }
+        assert_eq!(last_count, [1, 1], "each side's own ship call only");
+        // A turret and another rider are this player's own.
+        assert!(
+            temporal_call(1.0, 2.0, Some(30), PLAYER, Some(30), Some(AVATAR))
+                .is_some_and(|s| s.turret && !s.ship)
+        );
+        assert!(
+            temporal_call(1.0, 2.0, Some(31), PLAYER, Some(30), Some(AVATAR))
+                .is_some_and(|s| !s.turret && !s.ship)
+        );
+    }
+
+    /// Every centre of a 256-centre state reaches the host. A smaller state
+    /// ends the parts past its count, and the stop ends them all.
+    #[test]
+    fn a_heavy_builds_256_centres_all_reach_the_host() {
+        let all: Vec<AreaCenter> = (0..256u16)
+            .map(|i| AreaCenter {
+                dx: f32::from(i) - 128.5,
+                dy: f32::from(i) * 2.25,
+                turret: i % 3 == 0,
+                kind: if i < 200 { KIND_TEMPORAL } else { KIND_VORTEX },
+                scale: if i < 200 { 0.0 } else { 0.375 },
+            })
+            .collect();
+        let mut r = AreaRecv::default();
+        let mut take = |msgs: Vec<Message>, frame: u64| {
+            for m in msgs {
+                let bytes = m.encode().expect("each message fits a datagram");
+                let Ok(Message::AreaState(s)) = Message::decode(&bytes) else {
+                    panic!("an area state")
+                };
+                r.take(s, frame);
+            }
+            let live = r.live(frame);
+            live.into_iter().flat_map(|s| s.centers).collect::<Vec<_>>()
+        };
+        let got = take(messages(PeerId(1), 1000, &vals(), &all), 10);
+        assert_eq!(got, all, "every centre, in order");
+        let got = take(messages(PeerId(1), 1050, &vals(), &all[..5]), 13);
+        assert_eq!(got, all[..5], "the parts past a smaller state's go");
+        let got = take(messages(PeerId(1), 1100, &vals(), &all), 16);
+        assert_eq!(got, all);
+        assert!(
+            take(messages(PeerId(1), 1150, &vals(), &[]), 19).is_empty(),
+            "the stop ends every part"
+        );
+    }
+
+    /// A state's parts all arrive through the endpoint's filter in either
+    /// order, and a late part of an older send is dropped.
+    #[test]
+    fn a_states_parts_all_arrive_in_either_order() {
+        use ndml_net::reliability::LatestFilter;
+        let all: Vec<AreaCenter> = (0..256u16)
+            .map(|i| AreaCenter {
+                dx: f32::from(i),
+                dy: 1.0,
+                turret: false,
+                kind: KIND_TEMPORAL,
+                scale: 0.0,
+            })
+            .collect();
+        // One send's parts and the packet seq each went out in.
+        let send = |time_ms: u32, first_seq: u16| -> Vec<(u16, Message)> {
+            (first_seq..)
+                .zip(messages(PeerId(1), time_ms, &vals(), &all))
+                .collect()
+        };
+        let parts = send(1000, 40);
+        assert!(parts.len() >= 3, "a heavy state goes in parts");
+        let newest = parts.last().map_or(0, |p| p.0);
+        for reversed in [false, true] {
+            let mut filter = LatestFilter::default();
+            let mut r = AreaRecv::default();
+            let mut order = parts.clone();
+            if reversed {
+                order.reverse();
+            }
+            for (seq, m) in order {
+                let stream = m.stream().expect("an area state has a stream");
+                if !filter.accept(stream, seq, newest) {
+                    continue;
+                }
+                if let Message::AreaState(s) = m {
+                    r.take(s, 5);
+                }
+            }
+            let got: Vec<AreaCenter> = r.live(5).into_iter().flat_map(|s| s.centers).collect();
+            assert_eq!(got, all, "every centre, delivered reversed: {reversed}");
+        }
+        // A newer send's last part, then an older send's first part late:
+        // the older one is no newer state.
+        let mut r = AreaRecv::default();
+        let newer = send(600_050, 60);
+        let older = send(600_000, 40);
+        for (_, m) in newer.iter().rev().take(1).chain(older.iter().take(1)) {
+            if let Message::AreaState(s) = m.clone() {
+                r.take(s, 6);
+            }
+        }
+        let times: Vec<u32> = r.live(6).iter().map(|s| s.time_ms).collect();
+        assert_eq!(times, [600_050], "the older send's part is dropped");
+        // A sender whose clock started again (its game did) is heard.
+        let mut fresh = messages(PeerId(1), 3, &vals(), &all[..2]);
+        if let Some(Message::AreaState(s)) = fresh.pop() {
+            r.take(s, 7);
+        }
+        assert!(r.live(7).iter().any(|s| s.time_ms == 3));
+    }
+
     #[test]
     fn a_vortex_pull_goes_at_its_place_with_a_released_ones_count_folded_in() {
         let ship = Some((100.0, 50.0));
@@ -886,6 +1091,8 @@ mod tests {
                 };
                 n
             ],
+            part: 0,
+            parts: 1,
         };
         r.take(st(1, 1), 10);
         r.take(st(1, 2), 11);

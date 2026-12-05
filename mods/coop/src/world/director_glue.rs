@@ -29,9 +29,10 @@
 //! run-start value there. The enemy scaling `scaleWaves` makes after wave 120
 //! is one: the copies' speed and the cost of every enemy hit read it.
 //!
-//! * Host: [`DIRECTOR`] goes out as the [`DIRECTOR_CALL`] pseudo-call
-//!   (reliable; name and value in turn) when a value changes, at a session's
-//!   start, after a link comes back and every [`REFRESH_EVERY`] frames.
+//! * Host: [`DIRECTOR`] goes out as the [`crate::world::marks::DIRECTOR_CALL`]
+//!   pseudo-call (reliable; name and value in turn) when a value changes, at a
+//!   session's start, after a link comes back and every [`REFRESH_EVERY`]
+//!   frames.
 //! * Joining game: the host's values are written before the frame's copies
 //!   are made, and again whenever its own differ.
 //! * Own objects: what host-only code does to the player's own objects
@@ -78,9 +79,6 @@ pub const DIRECTOR: [&str; 5] = [
     "annihilationWaveRequirementModifier",
     "bossKills",
 ];
-/// The pseudo-call carrying [`DIRECTOR`] (not a script: a build that does
-/// not know it skips it).
-pub const DIRECTOR_CALL: &str = "ndml:director";
 /// The host sends its values again at least this often (frames), changed or
 /// not: a late join or a replay from the middle has no earlier send.
 pub const REFRESH_EVERY: u64 = 600;
@@ -405,7 +403,7 @@ impl WorldHooks {
         st.view.director.sent = Some((now, frame));
         Some(Message::WorldCall(WorldCall {
             time_ms: now_ms,
-            script: DIRECTOR_CALL.to_owned(),
+            script: crate::world::marks::DIRECTOR_CALL.to_owned(),
             args,
         }))
     }

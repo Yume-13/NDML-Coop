@@ -24,17 +24,18 @@
 //! that another instance's code made for a replicated instance sent without
 //! its set-up, so nothing on the joining game makes them.
 //!
-//! * Host, at such an instance's first state: the non-replicated instances
+//! * Host, at every instance's first state: the non-replicated instances
 //!   whose `leader` it is go with that state (object, variables, drawing
 //!   built-ins, alarms, and the leader's variables naming them).
-//! * Client, as that state is applied: the followers the copy lacks are made
-//!   at it, given their state and named in the copy's variables.
+//! * Client: the followers the copy lacks are made at it, given their state
+//!   and named in the copy's variables. A copy that runs its set-up gets
+//!   them at its next running frame, any other as that state is applied.
 //! * A shared shot whose maker's code dresses it after the create (the
 //!   Crucible's `spawnEdges` keeps a graphic in the burn's `follower`)
 //!   carries its followers in its one state ([`WorldHooks::shot_followers`]).
 //!   Only a follower the shot names in a variable goes.
 //!
-//! On the wire each is one pseudo built-in ([`FOLLOWER_BUILTIN`]) in the
+//! On the wire each is one pseudo built-in ([`marks::follower`]) in the
 //! first state (or the shot's built-ins); a receiver that does not know it
 //! skips it.
 
@@ -50,12 +51,7 @@ use super::super::classify::{Class, is_instance, object_index};
 use super::super::names::builtin_var as bv;
 use super::super::state::{self, BUILTINS, Captured, Stats};
 use super::WorldHooks;
-
-/// Pseudo built-in index on the wire (not in [`BUILTINS`]): one follower in a
-/// first state ([`encode`]); may repeat. Shares 252 with
-/// [`state::MAKER_EVENT_BUILTIN`], which goes only on states sent with their
-/// set-up; followers only on states sent without.
-pub const FOLLOWER_BUILTIN: u8 = 252;
+use crate::world::marks;
 
 /// Whether an instance naming a copy as its `leader` counts as one of the
 /// copy's followers in the top-up: it follows this copy, is live (not back
@@ -193,11 +189,7 @@ pub fn decode(v: &StateValue) -> Option<Follower> {
 /// The followers a first state carries.
 #[must_use]
 pub fn followers_in(c: &Captured) -> Vec<Follower> {
-    c.builtins
-        .iter()
-        .filter(|(i, _)| *i == FOLLOWER_BUILTIN)
-        .filter_map(|(_, v)| decode(v))
-        .collect()
+    marks::followers(&c.builtins).filter_map(decode).collect()
 }
 
 /// Encoded size of a pseudo built-in value (compact, as sent).
@@ -209,7 +201,7 @@ fn wire_bytes(v: &StateValue) -> usize {
         part: 0,
         parts: 1,
         vars: Vec::new(),
-        builtins: vec![(FOLLOWER_BUILTIN, v.clone().compact())],
+        builtins: vec![marks::follower(v.clone().compact())],
         alarms: Vec::new(),
     })
     .encode()
@@ -247,7 +239,7 @@ fn fitting(followers: &[Follower], bytes: usize) -> (Vec<(u8, StateValue)>, u64)
             continue;
         }
         used += n;
-        out.push((FOLLOWER_BUILTIN, v));
+        out.push(marks::follower(v));
     }
     (out, left)
 }
@@ -381,16 +373,15 @@ impl WorldHooks {
         found
             .into_iter()
             .filter(|(_, _, o)| {
-                self.class_of(call, *o, false)
+                self.class_of(call, *o)
                     .is_some_and(Class::may_go_with_an_enemy)
             })
             .map(|(l, id, _)| (l, id))
             .collect()
     }
 
-    /// Host, at the first state of an instance sent without its set-up
-    /// (`first`, of instance `id`): its followers its leader's code made, as
-    /// [`FOLLOWER_BUILTIN`] entries.
+    /// Host, at the first state of an instance (`first`, of instance `id`):
+    /// its followers its leader's code made, as [`marks::follower`] entries.
     pub(super) fn followers_attach(&self, call: &Call<'_>, id: &Value, first: &mut Captured) {
         let Some(me) = id_number(id) else { return };
         let mine = self.followers_scan(call).remove(&me).unwrap_or_default();
@@ -423,12 +414,7 @@ impl WorldHooks {
             let StateValue::Unresolved(o) = v else {
                 continue;
             };
-            if *o == 0
-                || !matches!(
-                    self.class_of(call, u32::from(*o), false),
-                    Some(Class::Other)
-                )
-            {
+            if *o == 0 || !matches!(self.class_of(call, u32::from(*o)), Some(Class::Other)) {
                 continue;
             }
             let Some(fid) = state::get_var(call, r, id, n).filter(is_instance) else {
@@ -486,7 +472,7 @@ impl WorldHooks {
         let mut world = 0u64;
         for (fid, o) in mine {
             if !self
-                .class_of(call, o, false)
+                .class_of(call, o)
                 .is_some_and(Class::may_go_with_an_enemy)
             {
                 continue;
@@ -591,13 +577,14 @@ impl WorldHooks {
 
     /// Client, as state `seq` of copy `copy` is applied (`first`): when it is
     /// the first, the followers it carries that the copy lacks, made and set
-    /// up.
+    /// up. A follower of an object this game lacks is left out.
     pub(super) fn followers_make(&self, call: &Call<'_>, copy: &Value, seq: u16, first: &Captured) {
-        let followers = if seq == 0 {
+        let mut followers = if seq == 0 {
             followers_in(first)
         } else {
             Vec::new()
         };
+        followers.retain(|f| self.object_here(call, u32::from(f.object)));
         if followers.is_empty() {
             return;
         }
@@ -709,14 +696,37 @@ mod tests {
         let c = Captured {
             builtins: vec![
                 (9, StateValue::Real(10.0)),
-                (state::ORIGIN_BUILTIN, StateValue::Whole(state::ORIGIN_COPY)),
-                (FOLLOWER_BUILTIN, encode(&glow())),
-                (FOLLOWER_BUILTIN, StateValue::Str("bad".into())),
+                marks::born_by_copy(),
+                marks::follower(encode(&glow())),
+                marks::follower(StateValue::Str("bad".into())),
             ],
             ..Captured::default()
         };
         assert_eq!(followers_in(&c), vec![glow()]);
-        assert!(BUILTINS.get(usize::from(FOLLOWER_BUILTIN)).is_none());
+    }
+
+    /// Followers are not read as the maker's event-1 mark, nor the mark as a
+    /// follower.
+    #[test]
+    fn a_first_state_with_followers_and_no_mark_runs_no_user_event_1() {
+        for entry in [
+            encode(&glow()),
+            encode(&glow()).compact(),
+            encode(&glow()).compact().expanded(),
+        ] {
+            let mut c = Captured {
+                builtins: vec![(9, StateValue::Real(10.0)), marks::follower(entry)],
+                ..Captured::default()
+            };
+            assert_eq!(followers_in(&c).len(), 1);
+            assert!(
+                !marks::maker_ran_event1(&c.builtins),
+                "followers alone are not the mark"
+            );
+            c.builtins.push(marks::event1_mark());
+            assert!(marks::maker_ran_event1(&c.builtins));
+            assert_eq!(followers_in(&c).len(), 1, "the mark is not a follower");
+        }
     }
 
     #[test]

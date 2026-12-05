@@ -706,6 +706,14 @@ mod tests {
     use super::*;
     use crate::rng::Rng;
 
+    /// `RECV_HISTORY` is a multiple of 64 that divides 65536, so `seen` lines
+    /// up with seq wrap.
+    #[test]
+    fn recv_history_lines_up_with_seq_wrap() {
+        assert_eq!(RECV_HISTORY % 64, 0);
+        assert_eq!(65_536 % u32::from(RECV_HISTORY), 0);
+    }
+
     #[test]
     fn sequence_comparison_wraps() {
         assert!(seq_newer(1, 0));

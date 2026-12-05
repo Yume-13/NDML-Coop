@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use ndml_net::lobby::ListenerState;
 
-/// Most datagrams sent per tick (about 55 µs each).
+/// Most datagrams sent per tick.
 pub const MAX_SEND_PER_TICK: usize = 64;
 /// Most datagrams received per tick.
 pub const MAX_RECV_PER_TICK: usize = 256;

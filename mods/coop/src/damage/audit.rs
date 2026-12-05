@@ -24,21 +24,39 @@
 //! [`super::glue`]). The count is off; [`Audit::register`] names
 //! the bracket sources for [`super::cause`] either way.
 //!
-//! Every hull writer is bracketed; the change of each `oSolid` during a call,
-//! minus what nested brackets explained, is attributed to that function
+//! Every hull writer is bracketed; the change of each instance it reads during
+//! a call, minus what nested brackets explained, is attributed to that function
 //! (the mod's own writes taken out, [`Audit::own_write`]). At each copy's
-//! measurement ([`Audit::measure`]) the bracketed damage is compared with
-//! the measured drop: damage the measurement missed is a **leak**, a drop no
-//! bracket explains is **unattributed**. Both are counted above 0 (hull
-//! below 0 is overkill).
+//! measurement ([`Audit::measure`]) the bracketed damage is compared with the
+//! measured drop: damage the measurement missed is a **leak**, a drop no
+//! bracket explains is **unattributed**. Both are counted above 0 (hull below 0
+//! is overkill).
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
+use super::nest::Nest;
+use super::scope::Hulls;
+
 /// Changes below this are float noise.
 const EPS: f64 = 1e-3;
+
+/// What nested calls and the mod's own writes did to an instance inside a
+/// bracket.
+#[derive(Debug, Clone, Copy, Default)]
+struct Explained {
+    raw: f64,
+    above: f64,
+}
+
+impl std::ops::AddAssign for Explained {
+    fn add_assign(&mut self, o: Self) {
+        self.raw += o.raw;
+        self.above += o.above;
+    }
+}
 
 /// Why damage the brackets saw was not in the measurement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,8 +155,8 @@ pub struct Audit {
     names: Vec<String>,
     rows: Vec<Row>,
     /// Per open bracket: per instance, change already explained by nested
-    /// calls (raw, and of the part above 0).
-    stack: Vec<HashMap<usize, (f64, f64)>>,
+    /// calls.
+    nest: Nest<usize, Explained>,
     /// Per instance: (source, change) since its last measurement.
     pending: HashMap<usize, Vec<(u16, f64)>>,
     totals: Totals,
@@ -169,24 +187,24 @@ impl Audit {
         self.names.get(usize::from(src)).map_or("?", String::as_str)
     }
 
+    /// A new game frame (no bracket is open between frames).
+    pub fn begin_frame(&mut self) {
+        self.nest.clear();
+    }
+
     /// A bracketed call begins (its "before" map is the hook's own state).
     pub fn enter(&mut self) {
-        self.stack.push(HashMap::new());
+        self.nest.enter();
     }
 
     /// A bracketed call of `src` ended. Returns the instances it changed
     /// (the glue tells [`Self::set_object`] their objects).
-    pub fn leave(
-        &mut self,
-        src: u16,
-        before: &HashMap<usize, f64>,
-        after: &HashMap<usize, f64>,
-    ) -> Vec<usize> {
-        let child = self.stack.pop().unwrap_or_default();
+    pub fn leave(&mut self, src: u16, before: &Hulls, after: &Hulls) -> Vec<usize> {
+        let child = self.nest.leave(|k| before.get(k).is_some());
         let mut changed = Vec::new();
         let s = usize::from(src);
-        for (&key, &b) in before {
-            let Some(&a) = after.get(&key) else {
+        for (key, b) in before.iter() {
+            let Some(a) = after.get(key) else {
                 if let Some(r) = self.rows.get_mut(s) {
                     r.vanished += 1;
                 }
@@ -197,20 +215,16 @@ impl Audit {
             }
             let total = a - b;
             let above = a.max(0.0) - b.max(0.0);
-            let (child_raw, child_above) = child.get(&key).copied().unwrap_or((0.0, 0.0));
-            let excl = above - child_above;
+            let inside = child.get(&key).copied().unwrap_or_default();
+            let excl = above - inside.above;
             if excl.abs() > EPS {
                 self.pending.entry(key).or_default().push((src, excl));
             }
-            if (total - child_raw).abs() > EPS {
+            if (total - inside.raw).abs() > EPS {
                 changed.push(key);
             }
-            if (total.abs() > EPS || above.abs() > EPS)
-                && let Some(parent) = self.stack.last_mut()
-            {
-                let e = parent.entry(key).or_insert((0.0, 0.0));
-                e.0 += total;
-                e.1 += above;
+            if total.abs() > EPS || above.abs() > EPS {
+                self.nest.add(key, Explained { raw: total, above });
             }
         }
         changed
@@ -223,13 +237,9 @@ impl Audit {
 
     /// The mod changed an instance's hull from `old` to `new`.
     pub fn own_write(&mut self, key: usize, old: f64, new: f64) {
-        let (delta, above) = (new - old, new.max(0.0) - old.max(0.0));
-        if (delta.abs() > EPS || above.abs() > EPS)
-            && let Some(top) = self.stack.last_mut()
-        {
-            let e = top.entry(key).or_insert((0.0, 0.0));
-            e.0 += delta;
-            e.1 += above;
+        let (raw, above) = (new - old, new.max(0.0) - old.max(0.0));
+        if raw.abs() > EPS || above.abs() > EPS {
+            self.nest.add(key, Explained { raw, above });
         }
     }
 
@@ -462,8 +472,33 @@ impl Audit {
 mod tests {
     use super::*;
 
-    fn m(v: &[(usize, f64)]) -> HashMap<usize, f64> {
-        v.iter().copied().collect()
+    /// A read of every `oSolid`.
+    fn m(v: &[(usize, f64)]) -> Hulls {
+        Hulls::All(v.iter().copied().collect())
+    }
+
+    /// A nested hit is taken out of the outer event's share through a call that
+    /// did not read it.
+    #[test]
+    fn a_nested_call_is_explained_through_a_bracket_that_did_not_read_it() {
+        let mut a = Audit::new();
+        let ev = a.register("oX_Step_0");
+        let part = a.register("partScript");
+        let hit = a.register("projectileHitsSolid");
+        a.enter();
+        a.enter();
+        a.enter();
+        let _ = a.leave(hit, &m(&[(1, 100.0)]), &m(&[(1, 75.0)]));
+        let own = |h: f64| Hulls::Own([Some((2, h)), None]);
+        let _ = a.leave(part, &own(9.0), &own(9.0));
+        let _ = a.leave(ev, &m(&[(1, 100.0), (2, 9.0)]), &m(&[(1, 70.0), (2, 9.0)]));
+        let c = a.measure(1, 30.0, false).unwrap();
+        assert!(!c.mismatch(), "{c:?}");
+        let rows = a.rows();
+        let get = |n: &str| rows.iter().find(|r| r.0 == n).unwrap().1.clone();
+        assert!((get("projectileHitsSolid").damage - 25.0).abs() < 1e-9);
+        assert!((get("oX_Step_0").damage - 5.0).abs() < 1e-9);
+        assert!(rows.iter().all(|r| r.0 != "partScript"));
     }
 
     #[test]

@@ -47,6 +47,8 @@ use ndml_net::msg::{DailyPick, StartStep};
 
 use crate::names;
 use crate::rules::countdown::{Countdown, START_COUNT};
+use crate::world::names as world_names;
+use crate::world::shots;
 
 /// The `gameMod*` flags carried: the first 12 of `names::GLOBAL_MODE`, one
 /// bit each in that order.
@@ -390,9 +392,106 @@ pub fn missing_hooks<'a>(needed: &[&'a str], failed: &[String]) -> Vec<&'a str> 
         .collect()
 }
 
+/// The other hooks a co-op run's protections need, each with what goes
+/// wrong without it.
+#[must_use]
+pub fn protection_hooks() -> Vec<(&'static str, &'static str)> {
+    let mut out = vec![
+        (
+            names::DRAW_END_SCORE_CREATE,
+            "a co-op run's score could go to the Steam leaderboards",
+        ),
+        (
+            names::CONTROLLER_STEP,
+            "no run tick: a co-op run could not be latched or played",
+        ),
+        (
+            names::CHECK_DESTROY_PLAYER,
+            "a downed player would die for real",
+        ),
+        (
+            names::POWERS_STEP,
+            "a downed ship would never be held or brought back",
+        ),
+        (
+            names::PLAYER_STEP,
+            "a downed ship would never be held or brought back",
+        ),
+        // Reported for the world as a whole: an essential handle not found.
+        (
+            world_names::WORLD_HANDLES,
+            "each game would play its own world, the host's enemies not shared",
+        ),
+        (
+            world_names::TICK,
+            "the host's enemies could not be shared: the joining player would see none of them",
+        ),
+        // Reported only when no create path could be hooked.
+        (
+            world_names::INSTANCE_CREATE,
+            "no birth could be seen: the joining game's own enemies would not be refused",
+        ),
+        (world_names::SPAWN_ENEMIES, OWN_WAVES),
+        (
+            world_names::CHOOSE_TARGET,
+            "the host's enemies would never go after the joining player, and the joining player's copies would chase their own picks",
+        ),
+        (
+            world_names::COPY_STEP_HOLD,
+            "a copy whose own Step starts its death (a boss's phases, the Star Eater) could die before the host's",
+        ),
+        (
+            world_names::STANDIN_OBSERVERS,
+            "an enemy after the joining player would find the host's ship instead",
+        ),
+        (
+            world_names::STANDIN_DEATHS,
+            "a death inside a bracket would run with the host's ship standing at the joining player's place: the host's kill procs would happen there",
+        ),
+        (
+            world_names::ACTIVATE_REGION,
+            "after a pause or the upgrade screen the copies would wake by the joining game's view: a Star Eater leg brought back without its segment would end itself",
+        ),
+        (
+            world_names::CONTROLLER_END_STEP,
+            "the copies would not be posed at the frame's end (drawn where their own code turned them) and the shared shots' frame-end work would be lost",
+        ),
+    ];
+    let lists: [(&[&'static str], &'static str); 6] = [
+        (&world_names::CHECK_DESTROY, DEATHS_NOT_SHARED),
+        (&world_names::HOST_DEATH_ONLY, HOST_DEATH_AGAIN),
+        (&world_names::WAVE_ALARMS, OWN_WAVES),
+        (&world_names::COPY_VIEW_DEATHS, VIEW_DEATHS),
+        (&shots::BEAM_COLLISIONS, SCRATCH_HITS),
+        (&shots::BLAST_COLLISIONS, SCRATCH_HITS),
+    ];
+    for (list, harm) in lists {
+        out.extend(list.iter().map(|&n| (n, harm)));
+    }
+    out
+}
+
+/// [`protection_hooks`]: without a `checkDestroy` script hooked.
+const DEATHS_NOT_SHARED: &str = "enemy deaths could not be shared: each game would kill the host's enemies itself, with its own drops";
+
+/// [`protection_hooks`]: without a script only the host's kill may run.
+const HOST_DEATH_AGAIN: &str = "what only the host's kill gives (a boss's drops, an achievement) would be given again on the joining game";
+
+/// [`protection_hooks`]: without a wave director's alarm or `spawnEnemies`.
+const OWN_WAVES: &str = "the joining game would run its own wave director beside the host's";
+
+/// [`protection_hooks`]: without a script by which an enemy ends itself for
+/// being outside this game's view.
+const VIEW_DEATHS: &str = "a copy would end itself by the joining game's view (a Star Eater's segment, a cargo train), early against the host's";
+
+/// [`protection_hooks`]: without a collision veto for the joining game's
+/// scratch beams and blasts.
+const SCRATCH_HITS: &str =
+    "a copy's own beam or blast on the joining game would hit as well as the host's";
+
 /// Why no run can be a co-op run in this game (`None`: they can). Needs
-/// `confirmLoadout` or `resumeRun`, and both `triggerSaveRun` and
-/// `deleteRunFiles`.
+/// `confirmLoadout` or `resumeRun`, both `triggerSaveRun` and
+/// `deleteRunFiles`, and each of [`protection_hooks`].
 #[must_use]
 pub fn run_safety(failed: &[String]) -> Option<String> {
     let lost = |n: &str| failed.iter().any(|f| f == n);
@@ -411,6 +510,13 @@ pub fn run_safety(failed: &[String]) -> Option<String> {
             ));
         }
     }
+    for (n, harm) in protection_hooks() {
+        if lost(n) {
+            why.push(format!("{n} could not be hooked: {harm}"));
+        }
+    }
+    // The shared damage brackets, by their own list.
+    why.extend(crate::damage::sites::lost_brackets(failed));
     (!why.is_empty()).then(|| why.join("; "))
 }
 
@@ -525,8 +631,8 @@ pub struct Joiner {
     /// Joining game: the link went after this game took the host's go
     /// (`Committed`) and before its start arrived. The host's start, sent
     /// again at the re-link, is then taken without a press ([`Self::start_due`]).
-    /// Spent by that start, a run of its own, a new count, or the host's picks
-    /// without a start.
+    /// Spent by that start, a run of its own, a new count, the host's picks
+    /// without a start, or a Resume Run press, which the screen refuses.
     word_given: bool,
 }
 
@@ -789,7 +895,7 @@ impl Joiner {
             }
             _ => {
                 log::info!(
-                    "co-op: start count {round}: {step:?} not taken here (late or not ours)"
+                    "co-op: start count {round}: {step:?} not taken here (late or not this game's)"
                 );
             }
         }
@@ -1080,6 +1186,13 @@ impl Joiner {
         }
         if resumed {
             self.no_resume = true;
+            // The waiting start is not made from a Resume Run visit, or the
+            // step would make it and have it refused every frame.
+            if std::mem::take(&mut self.word_given) {
+                log::info!(
+                    "co-op: Resume Run refused with the host's start waiting: the start both agreed to is spent"
+                );
+            }
             return (None, Confirm::ResumeBlocked);
         }
         // The host has started: this press applies its start. Else Start
@@ -1516,6 +1629,29 @@ mod tests {
         assert_eq!(sent.start_again(false), None);
     }
 
+    /// A word kept over a lost link is spent by the refused press on a Resume
+    /// Run visit, so the start is not made again every frame.
+    #[test]
+    fn a_kept_word_on_a_resume_run_screen_is_spent_by_the_refused_press() {
+        let t = Instant::now();
+        let (mut host, mut joiner) = pair();
+        let _ = host.host_confirm(true, false);
+        let _ = joiner.confirm(true, true, false, sentinel);
+        host.partner(true);
+        joiner.partner(true);
+        let _ = count_and_go(&mut host, &mut joiner, t);
+        let mut sent = HostSent::default();
+        sent.started(&rules(0b10));
+        joiner.link_changed();
+        host.link_changed();
+        let again = sent.start_again(true).cloned().expect("said again");
+        joiner.on_rules(true, again);
+        assert!(joiner.start_due(), "taken with no press");
+        let (_, c) = joiner.confirm(true, true, true, Own::default);
+        assert_eq!(c, Confirm::ResumeBlocked, "a linked Resume Run");
+        assert!(!joiner.start_due(), "not made again on the next frame");
+    }
+
     /// The host Ready first, then the joining player; the run starts only
     /// then, made by the host, followed by the joining game.
     #[test]
@@ -1893,6 +2029,51 @@ mod tests {
             let why = run_safety(&f(&[n])).expect("off");
             assert!(why.contains("write or delete the saved run"), "{why}");
         }
+    }
+
+    /// A missing hook of a co-op run's other protections turns co-op runs off
+    /// with its reason. Hooks that degrade on their own leave them on.
+    #[test]
+    fn every_protection_of_a_coop_run_needs_its_hooks() {
+        let f = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_owned()).collect() };
+        for (n, says) in [
+            (names::DRAW_END_SCORE_CREATE, "leaderboard"),
+            (names::CONTROLLER_STEP, "run tick"),
+            (names::CHECK_DESTROY_PLAYER, "downed"),
+            (names::POWERS_STEP, "downed"),
+            (names::PLAYER_STEP, "downed"),
+        ] {
+            let why = run_safety(&f(&[n])).unwrap_or_else(|| panic!("{n}: co-op runs stay on"));
+            assert!(why.contains(n) && why.contains(says), "{why}");
+        }
+        // Others degrade on their own (a hint bar, a sound): co-op runs stay on.
+        assert_eq!(run_safety(&f(&[names::CONFIRM_PAUSE])), None);
+    }
+
+    /// Every member of each list whose hooks a co-op run needs is a
+    /// protection, whatever the list's length.
+    #[test]
+    fn every_member_of_each_needed_list_is_a_protection() {
+        let all = protection_hooks();
+        for list in [
+            &world_names::CHECK_DESTROY[..],
+            &world_names::HOST_DEATH_ONLY[..],
+            &world_names::WAVE_ALARMS[..],
+            &world_names::COPY_VIEW_DEATHS[..],
+            &shots::BEAM_COLLISIONS[..],
+            &shots::BLAST_COLLISIONS[..],
+        ] {
+            for &n in list {
+                assert!(all.iter().any(|(p, _)| *p == n), "{n} is no protection");
+                let why = run_safety(&[n.to_owned()])
+                    .unwrap_or_else(|| panic!("{n}: co-op runs stay on"));
+                assert!(why.contains(n), "{why}");
+            }
+        }
+        let mut names: Vec<&str> = all.iter().map(|(n, _)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all.len(), "each protection once");
     }
 
     /// No count without a partner: a solo start (and a resumed one) is the

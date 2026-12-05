@@ -215,19 +215,111 @@ pub fn object_index(v: &Value) -> Option<u32> {
     }
 }
 
-/// Whether a value looks like a live instance id as the game returns them (a
-/// ref, or a number from 100000 up). `noone` (-4) and failures are not.
+/// Whether a value can name an instance: a ref that is not an object asset's.
+/// A plain number never does, as the runner hands every instance out as a ref.
 #[must_use]
 pub fn is_instance(v: &Value) -> bool {
-    match v {
-        Value::Ref(p) => *p & 0xFFFF_FFFF_0000_0000 != OBJECT_REF_TAG,
-        other => other.as_f64().is_some_and(|n| n >= 100_000.0),
+    matches!(v, Value::Ref(p) if *p & 0xFFFF_FFFF_0000_0000 != OBJECT_REF_TAG)
+}
+
+/// The game's `object_exists` answers by object index, each asked once.
+/// An index the game lacks is refused every time and, from a message,
+/// reported once. A check that gave no answer is asked again next time.
+#[derive(Debug, Default)]
+pub struct ObjectsHere {
+    /// `object_exists` by index, as the game answered.
+    exists: std::collections::HashMap<u32, bool>,
+    /// The indices from a message refused and reported.
+    reported: std::collections::HashSet<u32>,
+}
+
+/// One answer of [`ObjectsHere::check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectVerdict {
+    /// The index names an object of this game: use it.
+    pub usable: bool,
+    /// The first refusal of this index from a message: log it.
+    pub report: bool,
+}
+
+impl ObjectsHere {
+    /// Whether `obj` is an object of this game: the kept answer, else `ask`'s
+    /// (`None`: no answer, nothing kept). `from_message` reports a refusal.
+    pub fn check(
+        &mut self,
+        obj: u32,
+        from_message: bool,
+        ask: impl FnOnce() -> Option<bool>,
+    ) -> ObjectVerdict {
+        let kept = self.exists.get(&obj).copied();
+        let exists = kept.or_else(|| {
+            let said = ask();
+            if let Some(e) = said {
+                self.exists.insert(obj, e);
+            }
+            said
+        });
+        ObjectVerdict {
+            usable: exists == Some(true),
+            report: from_message && exists == Some(false) && self.reported.insert(obj),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The game's answer, counting the asks.
+    fn game(asked: &std::cell::Cell<u32>, says: Option<bool>) -> impl FnOnce() -> Option<bool> {
+        move || {
+            asked.set(asked.get() + 1);
+            says
+        }
+    }
+
+    /// Each index is asked once. A bad one is refused every time and reported
+    /// only the first time it comes in a message. No answer keeps nothing.
+    #[test]
+    fn an_object_index_is_asked_once_and_a_bad_one_from_a_message_reported_once() {
+        let mut here = ObjectsHere::default();
+        let asked = std::cell::Cell::new(0);
+        let ok = |usable, report| ObjectVerdict { usable, report };
+        assert_eq!(
+            here.check(120, true, game(&asked, Some(true))),
+            ok(true, false)
+        );
+        assert_eq!(
+            here.check(120, true, game(&asked, Some(false))),
+            ok(true, false)
+        );
+        assert_eq!(
+            here.check(9000, true, game(&asked, Some(false))),
+            ok(false, true)
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                here.check(9000, true, game(&asked, Some(false))),
+                ok(false, false)
+            );
+        }
+        assert_eq!(here.check(121, true, game(&asked, None)), ok(false, false));
+        assert_eq!(
+            here.check(121, true, game(&asked, Some(true))),
+            ok(true, false)
+        );
+        // Refused without a report, then reported from a message without asking
+        // again.
+        assert_eq!(
+            here.check(1300, false, game(&asked, Some(false))),
+            ok(false, false)
+        );
+        assert_eq!(
+            here.check(1300, true, game(&asked, Some(true))),
+            ok(false, true)
+        );
+        assert_eq!(asked.get(), 5);
+    }
 
     #[test]
     fn player_families_stay_local_whatever_their_root() {
@@ -316,10 +408,27 @@ mod tests {
             "a sprite"
         );
         assert_eq!(object_index(&Value::Undefined), None);
-        assert!(is_instance(&Value::Real(100_123.0)));
-        assert!(is_instance(&Value::Ref(0x0100_0002_0001_86A3)));
-        assert!(!is_instance(&Value::Real(-4.0)));
-        assert!(!is_instance(&Value::object(3)));
+    }
+
+    /// A value names an instance only as a runner reference, never as a plain
+    /// number.
+    #[test]
+    fn only_a_ref_names_an_instance_never_a_plain_number() {
+        assert!(!is_instance(&Value::Real(200_000.0)));
+        assert!(!is_instance(&Value::Int(200_000)));
+        assert!(!is_instance(&Value::Real(100_000.0)), "100000 exactly");
+        assert!(!is_instance(&Value::Real(100_123.0)));
+        assert!(!is_instance(&Value::Real(16_777_215.0)), "a colour");
+        assert!(!is_instance(&Value::Real(-4.0)), "noone");
         assert!(!is_instance(&Value::Undefined));
+        let by_id = |n: u64| Value::Ref(0x0400_0001_0000_0000 | n);
+        assert!(is_instance(&by_id(200_000)) && is_instance(&by_id(100_000)));
+        assert!(is_instance(&Value::Ref(0x0100_0002_0001_86A3)));
+        assert!(!is_instance(&Value::object(3)));
+        // A runner instance object (RValue kind 6) is read through its handle,
+        // not here.
+        assert!(!is_instance(&Value::Other { kind: 6 }));
+        let items = [by_id(100_001), Value::Real(200_000.0), Value::Real(-4.0)];
+        assert_eq!(items.map(|v| is_instance(&v)), [true, false, false]);
     }
 }

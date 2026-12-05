@@ -34,7 +34,8 @@
 //! * [`reliability`]: acks, resends, RTT/jitter/loss estimation.
 //! * [`clock`]: remote clock tracking and the interpolation delay.
 //! * [`interp`]: per-entity snapshot buffers and interpolation.
-//! * [`msg`]: the co-op message set.
+//! * [`msg`]: the co-op message set; `exemplars` holds one of each message
+//!   for tests.
 //! * [`damage`], [`status`]: shared damage and status effects.
 //! * [`session`]: co-op rules as pure state machines.
 //! * [`endpoint`]: connections, the hole-punch handshake and keepalives;
@@ -53,6 +54,8 @@ pub mod code;
 pub mod conditioner;
 pub mod damage;
 pub mod endpoint;
+#[cfg(any(test, feature = "test-support"))]
+pub mod exemplars;
 pub mod fileio;
 pub mod interp;
 pub mod lobby;

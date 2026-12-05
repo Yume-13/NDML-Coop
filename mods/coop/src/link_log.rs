@@ -129,7 +129,7 @@ pub struct LinkLog {
 }
 
 impl LinkLog {
-    /// Forget everything (outside a co-op run).
+    /// Forget everything (outside a co-op run and at a run's first frame).
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -364,6 +364,18 @@ mod tests {
                 out.extend(self.log.frame(&f));
             }
         }
+    }
+
+    /// The menus between two runs are no frame gap of the next run.
+    #[test]
+    fn a_run_after_the_menus_starts_its_line_again() {
+        let mut r = Feed::new();
+        assert!(r.run(0.0, 20.0, 1000, 1000, 0.0).is_empty());
+        // 700 s in the menus, then the next run.
+        r.log.reset();
+        assert_eq!(format!("{:?}", r.log), format!("{:?}", LinkLog::default()));
+        let lines = r.run(720.0, 760.0, 1000, 1000, 0.0);
+        assert!(lines.is_empty(), "{lines:#?}");
     }
 
     #[test]

@@ -67,7 +67,6 @@ jobs:
           New-Item -ItemType Directory -Force $dir | Out-Null
           Copy-Item target/release/ndmod_coop.dll $dir
           Copy-Item README.md, LICENSE.txt $dir
-          git archive --format=zip --prefix=ndml-coop-source/ -o "$dir/ndml-coop-source.zip" HEAD
           $zip = "dist/ndml-coop-$version-windows.zip"
           Compress-Archive -Path "$dir/*" -DestinationPath $zip
           "version=$version" >> $env:GITHUB_OUTPUT

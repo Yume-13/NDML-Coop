@@ -239,8 +239,15 @@ impl FrameSound {
     }
 }
 
-/// Entries per part, so a part always fits one datagram.
+/// Entries per part at their worst-case size, so a part always fits one
+/// datagram. [`MirrorFrame::split`] fits more when they encode smaller.
 pub const ENTRIES_PER_PART: usize = (MAX_MESSAGE - 16 - 1) / ENTRY_MAX_BYTES;
+
+/// The encoded size of an entry or a leader, or `max` if it cannot be encoded.
+fn encoded_size<T: Serialize>(v: &T, max: usize) -> usize {
+    let mut buf = [0u8; 32];
+    postcard::to_slice(v, &mut buf).map_or(max, |b| b.len())
+}
 
 /// The room `sounds` takes in the first part beyond the one byte of `None`.
 #[must_use]
@@ -252,7 +259,8 @@ pub fn sounds_room(sounds: Option<&FrameSounds>) -> usize {
 
 impl MirrorFrame {
     /// Split one frame into parts (at least one), each with the leaders of
-    /// its keys; other leaders and `sounds` go with the first part.
+    /// its keys; other leaders and `sounds` go with the first part. A part is
+    /// filled by what its entries and leaders encode to.
     #[must_use]
     pub fn split(
         peer: PeerId,
@@ -266,14 +274,18 @@ impl MirrorFrame {
         for l in leaders {
             of_key.entry(l.key).or_default().push(*l);
         }
-        // The part budget; the first part's less the sounds' room.
+        // The part budget in bytes; the first part's less the sounds' room.
         let budget = ENTRIES_PER_PART * ENTRY_MAX_BYTES;
         let first_budget = budget.saturating_sub(sounds_room(sounds.as_ref()));
         let mut parts: Vec<(Vec<MirrorEntry>, Vec<MirrorLeader>)> = vec![(Vec::new(), Vec::new())];
         let mut size = 0;
+        let mut first_size = 0;
         for e in entries {
             let ls = of_key.remove(&e.key).unwrap_or_default();
-            let n = ENTRY_MAX_BYTES + ls.len() * LEADER_MAX_BYTES;
+            let n = encoded_size(e, ENTRY_MAX_BYTES)
+                + ls.iter()
+                    .map(|l| encoded_size(l, LEADER_MAX_BYTES))
+                    .sum::<usize>();
             let cap = if parts.len() == 1 {
                 first_budget
             } else {
@@ -284,6 +296,9 @@ impl MirrorFrame {
                 size = 0;
             }
             size += n;
+            if parts.len() == 1 {
+                first_size = size;
+            }
             if let Some(p) = parts.last_mut() {
                 p.0.push(*e);
                 p.1.extend(ls);
@@ -292,8 +307,6 @@ impl MirrorFrame {
         // Leaders of keys not in this frame: the first part, as room allows.
         let mut rest: Vec<MirrorLeader> = of_key.into_values().flatten().collect();
         rest.sort_by_key(|l| l.key);
-        let first_size: usize =
-            parts[0].0.len() * ENTRY_MAX_BYTES + parts[0].1.len() * LEADER_MAX_BYTES;
         let room = first_budget.saturating_sub(first_size) / LEADER_MAX_BYTES;
         rest.truncate(room);
         parts[0].1.extend(rest);
@@ -527,8 +540,23 @@ impl ArrayDelta {
     }
 }
 
-/// Bytes of `Vars` content per message part.
-pub const VARS_PART_BYTES: usize = MAX_MESSAGE - 64;
+/// Bytes of a part's keys in a draw values message. The rest is the message's
+/// head and room for a piece's numbers.
+pub const VARS_PART_BYTES: usize = MAX_MESSAGE - 16;
+
+/// The smallest piece with its time. A part with less room left is full.
+const SMALLEST_PIECE: usize = 8;
+
+/// Bytes of a `u32` as a postcard varint.
+fn varint_len(v: u32) -> usize {
+    match v {
+        0..=0x7F => 1,
+        0x80..=0x3FFF => 2,
+        0x4000..=0x001F_FFFF => 3,
+        0x0020_0000..=0x0FFF_FFFF => 4,
+        _ => 5,
+    }
+}
 
 impl MirrorDraw {
     /// Whose instances.
@@ -591,21 +619,23 @@ impl MirrorDraw {
 pub type Parts<D> = Vec<Vec<(u32, KeyVars<D>)>>;
 
 /// Per-key values as at most 255 parts that fit a datagram each; a key too
-/// large for one part goes as numbered pieces. Returns the parts and the
-/// number of values, pieces or keys left out.
+/// large for one part goes as numbered pieces. Each piece goes into the first
+/// part with room for it. Returns the parts and the number of values, pieces
+/// or keys left out.
 #[must_use]
 pub fn split_keys<D: Serialize + Clone>(keys: Vec<(u32, KeyVars<D>)>) -> (Parts<D>, usize) {
-    // The time since goes beside each piece: a varint of at most 5 bytes.
-    let size_of =
-        |k: &KeyVars<D>| postcard::to_allocvec(k).map_or(usize::MAX, |b| b.len().saturating_add(5));
-    let mut out = Vec::new();
-    let mut cur: Vec<(u32, KeyVars<D>)> = Vec::new();
-    let mut size = 0;
+    // A piece's size with the time since beside it.
+    let mut buf = [0u8; MAX_MESSAGE];
+    let mut size_of = |k: &KeyVars<D>, after: u32| {
+        postcard::to_slice(k, &mut buf).map_or(usize::MAX, |b| b.len() + varint_len(after))
+    };
     let mut dropped = 0;
-    let mut pieces: Vec<(u32, KeyVars<D>)> = Vec::new();
+    // A size of `None` marks a numbered piece, sized when it is placed.
+    let mut pieces: Vec<(u32, KeyVars<D>, Option<usize>)> = Vec::new();
     for (after, k) in keys {
-        if size_of(&k) <= VARS_PART_BYTES {
-            pieces.push((after, k));
+        let whole = size_of(&k, after);
+        if whole <= VARS_PART_BYTES {
+            pieces.push((after, k, Some(whole)));
             continue;
         }
         let key = k.key;
@@ -621,43 +651,50 @@ pub fn split_keys<D: Serialize + Clone>(keys: Vec<(u32, KeyVars<D>)>) -> (Parts<
                     .map(|d| KeyVars::whole(key, Vec::new(), vec![d])),
             );
         for one in singles {
-            if size_of(&one) > VARS_PART_BYTES {
+            if size_of(&one, after) > VARS_PART_BYTES {
                 dropped += 1;
                 continue;
             }
             let mut grown = piece.clone();
             grown.vals.extend(one.vals.iter().cloned());
             grown.deltas.extend(one.deltas.iter().cloned());
-            if size_of(&grown) > VARS_PART_BYTES {
-                pieces.push((after, std::mem::replace(&mut piece, one)));
+            if size_of(&grown, after) > VARS_PART_BYTES {
+                pieces.push((after, std::mem::replace(&mut piece, one), None));
             } else {
                 piece = grown;
             }
         }
         if !piece.vals.is_empty() || !piece.deltas.is_empty() {
-            pieces.push((after, piece));
+            pieces.push((after, piece, None));
         }
         let Ok(n) = u8::try_from(pieces.len() - first) else {
             dropped += pieces.len() - first;
             pieces.truncate(first);
             continue;
         };
-        for (i, (_, p)) in pieces[first..].iter_mut().enumerate() {
+        for (i, (_, p, _)) in pieces[first..].iter_mut().enumerate() {
             p.piece = i as u8;
             p.pieces = n;
         }
     }
-    for k in pieces {
-        let n = size_of(&k.1);
-        if size + n > VARS_PART_BYTES && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            size = 0;
+    let mut out: Parts<D> = Vec::new();
+    // The room left in each part, and the first part that still has some.
+    let mut room: Vec<usize> = Vec::new();
+    let mut open = 0;
+    for (after, k, size) in pieces {
+        let n = size.unwrap_or_else(|| size_of(&k, after));
+        let i = if let Some(i) = room[open..].iter().position(|&r| r >= n) {
+            open + i
+        } else {
+            out.push(Vec::new());
+            room.push(VARS_PART_BYTES);
+            out.len() - 1
+        };
+        room[i] = room[i].saturating_sub(n);
+        out[i].push((after, k));
+        while room.get(open).is_some_and(|&r| r < SMALLEST_PIECE) {
+            open += 1;
         }
-        size += n;
-        cur.push(k);
-    }
-    if !cur.is_empty() {
-        out.push(cur);
     }
     dropped += out.iter().skip(255).map(Vec::len).sum::<usize>();
     out.truncate(255);
@@ -957,6 +994,157 @@ mod tests {
             (32767, -32767, 0, 255)
         );
         assert!((far.angle_deg() - 270.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn draw_value_parts_go_out_full() {
+        use crate::msg::StateValue;
+        use crate::packet::MAX_MESSAGE;
+        // Many keys with one small value each, and every seventh a trail with
+        // two arrays.
+        let trail = |key: u16| {
+            let points: Vec<StateValue> = (0..12)
+                .map(|i| StateValue::Real(f64::from(i) * 17.25 + f64::from(key)))
+                .collect();
+            KeyVars::whole(
+                key,
+                vec![
+                    (0, StateValue::Array(points.clone())),
+                    (1, StateValue::Array(points)),
+                ],
+                Vec::new(),
+            )
+        };
+        let small = |key: u16| KeyVars::whole(key, vec![(1, StateValue::Real(3.0))], Vec::new());
+        let keys: Vec<(u32, KeyVars)> = (0..900u16)
+            .map(|k| (33, if k % 7 == 0 { trail(k) } else { small(k) }))
+            .collect();
+        let total = keys.len();
+        let (parts, dropped) = MirrorDraw::split_ticks(PeerId(1), 123_456, keys.clone());
+        assert_eq!(dropped, 0);
+        let sizes: Vec<usize> = parts
+            .iter()
+            .map(|p| Message::MirrorDraw(p.clone()).encode().unwrap().len())
+            .collect();
+        assert!(sizes.iter().all(|&n| n <= MAX_MESSAGE), "{sizes:?}");
+        // Every part but the last is full to within the smallest key.
+        let (_, full) = sizes.split_last().unwrap();
+        assert!(full.len() >= 5, "{sizes:?}");
+        assert!(full.iter().all(|&n| n + 24 > MAX_MESSAGE), "{sizes:?}");
+        // Every key is there once, whole.
+        let mut got: Vec<(u32, KeyVars)> = parts
+            .into_iter()
+            .flat_map(|p| match p {
+                MirrorDraw::Ticks { keys, .. } => keys,
+                _ => Vec::new(),
+            })
+            .collect();
+        got.sort_by_key(|(_, k)| k.key);
+        assert_eq!(got.len(), total);
+        assert_eq!(got, keys);
+        assert_eq!(
+            [0, 127, 128, 16_383, 16_384, u32::MAX].map(varint_len),
+            [1, 1, 2, 2, 3, 5]
+        );
+    }
+
+    /// Bytes and parts of a frame of `n` entries spread over the field, one in
+    /// ten with a leader change.
+    fn frame_traffic(n: u16) -> (usize, usize) {
+        let entries: Vec<MirrorEntry> = (0..n)
+            .map(|i| {
+                let f = f64::from(i % 30);
+                MirrorEntry::quantize(
+                    1000 + i,
+                    40.0 + 7.3 * f,
+                    900.0 - 3.1 * f,
+                    2.9 * f,
+                    f,
+                    1.0,
+                    1.0,
+                    0.8,
+                )
+            })
+            .collect();
+        let leaders: Vec<MirrorLeader> = (0..n)
+            .step_by(10)
+            .map(|i| MirrorLeader::new(1000 + i, Some(1001 + i), 4.0, -2.0))
+            .collect();
+        let parts = MirrorFrame::split(PeerId(1), 123_456, &entries, &leaders, None);
+        let bytes = parts
+            .iter()
+            .map(|p| {
+                Message::MirrorFrame(p.clone())
+                    .encode()
+                    .map_or(usize::MAX / 4, |b| b.len())
+            })
+            .sum();
+        (bytes, parts.len())
+    }
+
+    /// 300 entries take ten times the bytes of 30, within their worst case, and
+    /// no more datagrams than those bytes need.
+    #[test]
+    fn a_frames_bytes_and_datagrams_grow_with_its_entries_no_faster() {
+        use crate::packet::MAX_MESSAGE;
+        let (b30, p30) = frame_traffic(30);
+        let (b300, p300) = frame_traffic(300);
+        assert!(
+            19 * b30 <= 2 * b300 && 2 * b300 <= 21 * b30,
+            "{b30} and {b300} bytes"
+        );
+        assert!(
+            b300 <= 300 * ENTRY_MAX_BYTES,
+            "{b300} bytes for 300 entries"
+        );
+        assert_eq!(p30, 1);
+        // As few datagrams as the bytes allow, plus the last part's rest.
+        assert!(
+            p300 <= b300.div_ceil(MAX_MESSAGE - ENTRY_MAX_BYTES - 3),
+            "{p300} parts, {b300} bytes"
+        );
+    }
+
+    #[test]
+    fn parts_are_filled_by_what_their_entries_encode_to() {
+        use crate::packet::MAX_MESSAGE;
+        // Entries near the middle of the field with small keys.
+        let play: Vec<MirrorEntry> = (0..400u16)
+            .map(|i| {
+                MirrorEntry::quantize(i, 300.0 + f64::from(i), 200.0, 90.0, 1.0, 1.0, 1.0, 1.0)
+            })
+            .collect();
+        let parts = MirrorFrame::split(PeerId(1), 123_456, &play, &[], None);
+        // Each part fits a datagram, and all but the last are full to within
+        // one entry.
+        let sizes: Vec<usize> = parts
+            .iter()
+            .map(|p| Message::MirrorFrame(p.clone()).encode().unwrap().len())
+            .collect();
+        assert!(sizes.iter().all(|&n| n <= MAX_MESSAGE), "{sizes:?}");
+        let (last, full) = sizes.split_last().unwrap();
+        assert!(!full.is_empty() && *last > 0);
+        assert!(
+            full.iter().all(|&n| n + ENTRY_MAX_BYTES + 3 > MAX_MESSAGE),
+            "{sizes:?}"
+        );
+        assert!(parts[0].entries.len() > ENTRIES_PER_PART);
+        // Nothing is lost or reordered.
+        let joined: Vec<MirrorEntry> = parts.iter().flat_map(|p| p.entries.clone()).collect();
+        assert_eq!(joined, play);
+        assert!(
+            parts
+                .iter()
+                .enumerate()
+                .all(|(i, p)| usize::from(p.part) == i)
+        );
+        // The smallest entries, with a two-byte count past 127, still fit one
+        // datagram a part.
+        let small = vec![MirrorEntry::quantize(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0); 1000];
+        for p in MirrorFrame::split(PeerId(1), u32::MAX, &small, &[], None) {
+            assert!(p.entries.len() > 127 || usize::from(p.part) + 1 == usize::from(p.parts));
+            assert!(Message::MirrorFrame(p).encode().is_ok());
+        }
     }
 
     #[test]

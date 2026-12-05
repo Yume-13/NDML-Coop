@@ -61,6 +61,11 @@ pub struct Config {
     pub color: String,
     pub show_names: bool,
     pub show_marker: bool,
+    /// How much fainter the partner's things are drawn, in percent: see `mirror::fade`.
+    #[serde(default = "fade_pct")]
+    pub partner_fade: i64,
+    #[serde(default = "fade_near")]
+    pub partner_fade_near: bool,
     /// The partner's sounds here, a fraction of their normal gain (0 = off:
     /// none played, none asked for): see `sound`.
     #[serde(default = "half")]
@@ -83,6 +88,16 @@ pub struct Config {
 /// The default when the key is missing.
 fn half() -> f64 {
     0.5
+}
+
+/// `partner_fade`'s default when the key is missing.
+fn fade_pct() -> i64 {
+    i64::from(crate::mirror::fade::DEFAULT_PCT)
+}
+
+/// `partner_fade_near`'s default when the key is missing.
+fn fade_near() -> bool {
+    crate::mirror::fade::DEFAULT_NEAR
 }
 
 /// Validated settings.
@@ -117,6 +132,10 @@ pub struct Settings {
     /// `wild_mods`: this player's own wild mods in a co-op run, the Co-op page's
     /// Wild Mods row (`wild`).
     pub wild_mods: crate::wild::WildMods,
+    /// `partner_fade` in percent, one of `mirror::fade::STEPS`.
+    pub partner_fade: u8,
+    /// `partner_fade_near`: the fade only near this player's ship.
+    pub partner_fade_near: bool,
 }
 
 /// Clamp `v` into `[lo, hi]`; NaN/inf become `default`. Warns when it changed.
@@ -218,6 +237,12 @@ impl Config {
                 &mut w,
             ),
             wild_mods: self.wild_mods,
+            partner_fade: {
+                let (p, warn) = crate::mirror::fade::pct_from_config(self.partner_fade);
+                w.extend(warn);
+                p
+            },
+            partner_fade_near: self.partner_fade_near,
         };
         (settings, w)
     }
@@ -367,6 +392,29 @@ mod tests {
         assert!((s.damage_mult - 1.0).abs() < 1e-12);
         assert_eq!(s.respawn, Duration::from_secs(45));
         assert!(s.overlay);
+        assert_eq!(
+            (s.partner_fade, s.partner_fade_near),
+            (60, true),
+            "default: \"60% Fainter\" with proximity on"
+        );
+    }
+
+    #[test]
+    fn partner_fade_reads_files_without_its_keys_and_odd_numbers() {
+        let file = crate::NDML_DEFAULT_CONFIG
+            .lines()
+            .filter(|l| !l.starts_with("partner_fade"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let c: Config = toml::from_str(&file).unwrap();
+        let (s, w) = c.validate();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!((s.partner_fade, s.partner_fade_near), (60, true));
+        let mut c = defaults();
+        c.partner_fade = 40;
+        let (s, w) = c.validate();
+        assert_eq!(s.partner_fade, 35);
+        assert!(w.iter().any(|w| w.contains("partner_fade = 40")), "{w:?}");
     }
 
     /// "Random" in any case and spacing is automatic; any other name

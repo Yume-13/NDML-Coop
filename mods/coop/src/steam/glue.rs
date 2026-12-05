@@ -275,13 +275,6 @@ fn index_of(v: &Value) -> Option<i64> {
     }
 }
 
-fn is_instance(v: &Value) -> bool {
-    match v {
-        Value::Ref(_) => true,
-        other => other.as_f64().is_some_and(|n| n >= 100_000.0),
-    }
-}
-
 /// The most the game's close waits for a goodbye to reach Steam's queue.
 pub const GOODBYE_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
 
@@ -700,7 +693,7 @@ impl SteamCoop {
         let Ok(v) = made else {
             return Some(false);
         };
-        if !is_instance(&v) || !self.exists(call, &v) {
+        if !crate::world::classify::is_instance(&v) || !self.exists(call, &v) {
             return Some(false);
         }
         let mut key = 0;

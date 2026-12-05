@@ -23,9 +23,9 @@
 //! Which local hull changes on a copy are the joining player's (pure part;
 //! the hooks are in [`super::glue`]). Only those cross the network; every
 //! other local change to a copy's hull is the host's and is put back at once.
-//! Each hull writer ([`super::glue::AUDIT_SITES`]) is bracketed, its context
-//! decided from the call's `self` and `other`, its changes taken from an
-//! `oSolid` sweep before and after:
+//! Each hull writer ([`super::sites::AUDIT_SITES`]) is bracketed, its context
+//! decided from the call's `self` and `other`, its changes taken from a read
+//! of `hull` before and after ([`super::scope`]):
 //!
 //! * [`Ctx::Player`]: `self` or `other` is player-side (the mirror's rule).
 //! * [`Ctx::Chained`]: `self` is not a measured copy and took a player-side
@@ -36,6 +36,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+
+use super::nest::Nest;
+use super::scope::Hulls;
 
 /// Changes below this are float noise.
 const EPS: f64 = 1e-3;
@@ -74,18 +77,30 @@ pub struct SourceRow {
     pub restored_events: u64,
 }
 
-#[derive(Debug, Default)]
-struct Bracket {
-    /// Per instance: change made by nested brackets that counted.
-    counted: HashMap<usize, f64>,
-    /// Per instance: the mod's own writes inside this bracket.
-    own: HashMap<usize, f64>,
+/// What was done to an instance inside a bracket.
+#[derive(Debug, Clone, Copy, Default)]
+struct Inside {
+    /// Change made by nested brackets that counted.
+    counted: f64,
+    /// The mod's own writes.
+    own: f64,
+}
+
+impl std::ops::AddAssign for Inside {
+    fn add_assign(&mut self, o: Self) {
+        self.counted += o.counted;
+        self.own += o.own;
+    }
+}
+
+fn denoised(v: f64) -> f64 {
+    if v.abs() > EPS { v } else { 0.0 }
 }
 
 /// See the module docs.
 #[derive(Debug, Default)]
 pub struct Causes {
-    stack: Vec<Bracket>,
+    nest: Nest<usize, Inside>,
     frame: u64,
     /// Instance key -> last frame a counted change lowered its hull.
     hit: HashMap<usize, u64>,
@@ -98,6 +113,24 @@ pub struct Causes {
     /// Drops the measurement saw that no counted context explains (not
     /// reported: a cause outside every bracket is not the player's).
     unexplained: (u64, f64),
+    missed: Missed,
+}
+
+/// What brackets of their call's own instances missed, by a read of every
+/// `oSolid` (the audit).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Missed {
+    /// Brackets checked.
+    pub checked: u64,
+    /// Missed changes on copies, their hull, and those in a context that
+    /// counts.
+    pub changes: u64,
+    pub hull: f64,
+    pub counted: u64,
+    /// Per source function: such changes.
+    pub by_source: HashMap<u16, u64>,
+    /// Such changes on instances that are not copies.
+    pub others: u64,
 }
 
 impl Causes {
@@ -110,7 +143,7 @@ impl Causes {
     /// A new game frame (the taint window is this frame and the last).
     pub fn begin_frame(&mut self, frame: u64) {
         self.frame = frame;
-        self.stack.clear();
+        self.nest.clear();
         self.hit.retain(|_, f| frame.saturating_sub(*f) <= 1);
         self.counted.retain(|_, c| frame.saturating_sub(c.1) <= 2);
     }
@@ -144,15 +177,19 @@ impl Causes {
 
     /// A bracketed call begins.
     pub fn enter(&mut self) {
-        self.stack.push(Bracket::default());
+        self.nest.enter();
     }
 
     /// The mod wrote `delta` to `key`'s hull (not a game cause).
     pub fn own_write(&mut self, key: usize, delta: f64) {
-        if delta.abs() > EPS
-            && let Some(top) = self.stack.last_mut()
-        {
-            *top.own.entry(key).or_insert(0.0) += delta;
+        if delta.abs() > EPS {
+            self.nest.add(
+                key,
+                Inside {
+                    counted: 0.0,
+                    own: delta,
+                },
+            );
         }
     }
 
@@ -163,24 +200,30 @@ impl Causes {
         &mut self,
         src: u16,
         ctx: Ctx,
-        before: &HashMap<usize, f64>,
-        after: &HashMap<usize, f64>,
+        before: &Hulls,
+        after: &Hulls,
         is_copy: &dyn Fn(usize) -> bool,
     ) -> Vec<(usize, f64)> {
-        let child = self.stack.pop().unwrap_or_default();
+        let child = self.nest.leave(|k| before.get(k).is_some());
         let mut restore = Vec::new();
-        let mut up_counted: Vec<(usize, f64)> = Vec::new();
-        let mut up_own: Vec<(usize, f64)> = Vec::new();
-        for (&key, &b) in before {
-            let Some(&a) = after.get(&key) else { continue };
+        for (key, b) in before.iter() {
+            let Some(a) = after.get(key) else { continue };
             if !(a.is_finite() && b.is_finite()) {
                 continue;
             }
-            let own = child.own.get(&key).copied().unwrap_or(0.0);
-            let nested = child.counted.get(&key).copied().unwrap_or(0.0);
+            let Inside {
+                counted: nested,
+                own,
+            } = child.get(&key).copied().unwrap_or_default();
             let mine = a - b - own - nested;
-            if own.abs() > EPS {
-                up_own.push((key, own));
+            // On to the bracket around it: the mod's own writes, and what
+            // counted.
+            let up = Inside {
+                counted: denoised(if ctx.counts() { mine + nested } else { nested }),
+                own: denoised(own),
+            };
+            if up.counted != 0.0 || up.own != 0.0 {
+                self.nest.add(key, up);
             }
             if ctx.counts() {
                 if mine < -EPS {
@@ -193,14 +236,7 @@ impl Causes {
                         self.row(src).lowered[ctx.index()] += -mine;
                     }
                 }
-                let total = mine + nested;
-                if total.abs() > EPS {
-                    up_counted.push((key, total));
-                }
                 continue;
-            }
-            if nested.abs() > EPS {
-                up_counted.push((key, nested));
             }
             if mine.abs() <= EPS || !is_copy(key) {
                 continue;
@@ -212,15 +248,62 @@ impl Causes {
             }
             restore.push((key, a - mine));
         }
-        if let Some(parent) = self.stack.last_mut() {
-            for (k, d) in up_counted {
-                *parent.counted.entry(k).or_insert(0.0) += d;
+        restore
+    }
+
+    /// The audit's check of a bracket of its call's own instances, before its
+    /// [`Self::leave`]. Returns how many changes on copies it missed
+    /// ([`Self::missed`]).
+    pub fn witness(
+        &mut self,
+        src: u16,
+        ctx: Ctx,
+        read: &Hulls,
+        all_before: &HashMap<usize, f64>,
+        all_after: &HashMap<usize, f64>,
+        is_copy: &dyn Fn(usize) -> bool,
+    ) -> u64 {
+        if !self.nest.open() {
+            return 0;
+        }
+        let mut n = 0;
+        for (&key, &b) in all_before {
+            if read.get(key).is_some() {
+                continue;
             }
-            for (k, d) in up_own {
-                *parent.own.entry(k).or_insert(0.0) += d;
+            let Some(&a) = all_after.get(&key) else {
+                continue;
+            };
+            if !(a.is_finite() && b.is_finite()) {
+                continue;
+            }
+            let inside = self.nest.inside(key);
+            let mine = a - b - inside.own - inside.counted;
+            if mine.abs() <= EPS {
+                continue;
+            }
+            if is_copy(key) {
+                n += 1;
+                self.missed.hull += mine.abs();
+            } else {
+                self.missed.others += 1;
             }
         }
-        restore
+        self.missed.checked += 1;
+        self.missed.changes += n;
+        if n > 0 {
+            if ctx.counts() {
+                self.missed.counted += n;
+            }
+            *self.missed.by_source.entry(src).or_default() += n;
+        }
+        n
+    }
+
+    /// What [`Self::witness`] found so far.
+    #[must_use]
+    pub fn missed(&self) -> &Missed {
+        &self.missed
     }
 
     fn row(&mut self, src: u16) -> &mut SourceRow {
@@ -276,8 +359,114 @@ impl Causes {
 mod tests {
     use super::*;
 
-    fn m(v: &[(usize, f64)]) -> HashMap<usize, f64> {
-        v.iter().copied().collect()
+    /// A read of every `oSolid`.
+    fn m(v: &[(usize, f64)]) -> Hulls {
+        Hulls::All(v.iter().copied().collect())
+    }
+
+    /// A read of the call's own instances.
+    fn own(a: Option<(usize, f64)>, b: Option<(usize, f64)>) -> Hulls {
+        Hulls::Own([a, b])
+    }
+
+    #[test]
+    fn a_read_of_the_calls_own_instances_attributes_as_a_read_of_all() {
+        let copy = |k: usize| k == 1 || k == 2;
+        let run = |wide: bool| {
+            let mut c = Causes::new();
+            c.begin_frame(10);
+            let ends = |b: [(usize, f64); 2], a: [(usize, f64); 2]| {
+                if wide {
+                    let rest = [(5, 70.0), (6, 80.0)];
+                    (
+                        m(&[b[0], b[1], rest[0], rest[1]]),
+                        m(&[a[0], a[1], rest[0], rest[1]]),
+                    )
+                } else {
+                    (own(Some(b[0]), Some(b[1])), own(Some(a[0]), Some(a[1])))
+                }
+            };
+            c.enter();
+            let (b, a) = ends([(1, 100.0), (9, 3.0)], [(1, 90.0), (9, 3.0)]);
+            let r1 = c.leave(1, Ctx::Player, &b, &a, &copy);
+            c.enter();
+            let (b, a) = ends([(2, 50.0), (9, 3.0)], [(2, 45.0), (9, 3.0)]);
+            let r2 = c.leave(0, Ctx::Host, &b, &a, &copy);
+            (r1, r2, c.totals(), c.touched(1), c.take_counted(1, 10.0))
+        };
+        let (narrow, wide) = (run(false), run(true));
+        assert_eq!(narrow, wide);
+        assert!(narrow.0.is_empty(), "the player's hit stays");
+        assert_eq!(narrow.1, vec![(2, 50.0)]);
+    }
+
+    #[test]
+    fn the_witness_counts_what_a_read_of_the_calls_own_instances_missed() {
+        let mut c = Causes::new();
+        c.begin_frame(4);
+        let copy = |k: usize| k == 1 || k == 7;
+        let all = |h7: f64, h1: f64| -> HashMap<usize, f64> {
+            [(2, 10.0), (7, h7), (1, h1)].into_iter().collect()
+        };
+        // A part's call reads itself only: its own change on copy 1 is missed.
+        c.enter();
+        c.enter();
+        let _ = c.leave(1, Ctx::Player, &m(&[(7, 100.0)]), &m(&[(7, 60.0)]), &copy);
+        let read = own(Some((2, 10.0)), None);
+        let (wb, wa) = (all(100.0, 50.0), all(60.0, 45.0));
+        assert_eq!(c.witness(3, Ctx::Chained, &read, &wb, &wa, &copy), 1);
+        let _ = c.leave(3, Ctx::Chained, &read, &read, &copy);
+        let missed = c.missed().clone();
+        assert_eq!((missed.checked, missed.changes, missed.counted), (1, 1, 1));
+        assert!((missed.hull - 5.0).abs() < 1e-9);
+        assert_eq!(missed.by_source.get(&3), Some(&1));
+        c.enter();
+        let (b, a) = (own(Some((1, 45.0)), None), own(Some((1, 40.0)), None));
+        let (wb, wa) = (all(60.0, 45.0), all(60.0, 40.0));
+        assert_eq!(c.witness(0, Ctx::Host, &b, &wb, &wa, &copy), 0);
+        let _ = c.leave(0, Ctx::Host, &b, &a, &copy);
+        assert_eq!((c.missed().checked, c.missed().changes), (2, 1));
+        c.enter();
+        let (wb, wa) = (all(60.0, 40.0), all(60.0, 40.0));
+        let wa: HashMap<usize, f64> = wa
+            .into_iter()
+            .map(|(k, h)| (k, if k == 2 { 9.0 } else { h }))
+            .collect();
+        assert_eq!(c.witness(0, Ctx::Host, &b, &wb, &wa, &copy), 0);
+        let _ = c.leave(0, Ctx::Host, &b, &b, &copy);
+        assert_eq!((c.missed().changes, c.missed().others), (1, 1));
+    }
+
+    #[test]
+    fn nested_changes_on_an_instance_the_bracket_did_not_read_go_up() {
+        let mut c = Causes::new();
+        c.begin_frame(3);
+        let copy = |k: usize| k == 1 || k == 7;
+        // A host event, a part's call of its own instance, then a hit and a
+        // write on copy 7.
+        c.enter();
+        c.enter();
+        c.enter();
+        let r = c.leave(2, Ctx::Player, &m(&[(7, 100.0)]), &m(&[(7, 60.0)]), &copy);
+        assert!(r.is_empty());
+        c.own_write(7, 5.0);
+        let r = c.leave(
+            1,
+            Ctx::Host,
+            &own(Some((2, 10.0)), None),
+            &own(Some((2, 10.0)), None),
+            &copy,
+        );
+        assert!(r.is_empty());
+        let r = c.leave(
+            0,
+            Ctx::Host,
+            &m(&[(2, 10.0), (7, 100.0)]),
+            &m(&[(2, 10.0), (7, 65.0)]),
+            &copy,
+        );
+        assert!(r.is_empty(), "{r:?}");
+        assert!((c.take_counted(7, 40.0) - 40.0).abs() < 1e-9);
     }
 
     #[test]

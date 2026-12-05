@@ -28,65 +28,24 @@
 //!   ancestry or player family and it was made after the run started. It is
 //!   then tracked like an enemy (spawn flagged [`EnemySpawn::DEPENDENCY`])
 //!   and ticked by the run step. A maker is named in the first state
-//!   ([`MAKER_BUILTIN`]) so the client makes it first.
+//!   ([`marks::maker`]) so the client makes it first.
 //! * Client: a dependency spawn is made like an enemy and ticked by the run
 //!   step; its local creates of that kind are vetoed.
 //!
 //! [`EnemySpawn::DEPENDENCY`]: ndml_net::msg::EnemySpawn::DEPENDENCY
-//! [`MAKER_BUILTIN`]: super::super::state::MAKER_BUILTIN
+//! [`marks::maker`]: crate::world::marks::maker
 
 #![forbid(unsafe_code)]
-
-use std::collections::{HashMap, HashSet};
 
 use ndml_net::msg::NetId;
 use ndml_sdk::{Call, Value};
 
+use super::super::dep_tables::Maker;
 use super::{Class, WorldHooks};
+use crate::ids::InstKey;
 
 /// GML `all` (a `with` target).
 const ALL: f64 = -3.0;
-
-/// Dependency bookkeeping (both roles).
-#[derive(Debug, Default)]
-pub(super) struct Deps {
-    /// Host: dependencies by instance key (their ids), ticked by the run step.
-    pub host: HashMap<usize, Value>,
-    /// Host: the highest instance id when the run started (`None`: not read
-    /// yet, no dependency is taken).
-    pub watermark: Option<f64>,
-    /// Host: objects judged (eligible or not by ancestry).
-    eligible: HashMap<u16, bool>,
-    /// Host: the non-enemy making an enemy now (a stack: creates nest).
-    pub makers_pending: Vec<(usize, u16, Value)>,
-    /// Host: the enemies non-enemies made, by key: (maker key, object, id,
-    /// frame).
-    makers: HashMap<usize, (usize, u16, Value, u64)>,
-    /// Host: instances the wave code made (world spawns, by key): what they
-    /// make is a world spawn too.
-    pub world: HashSet<usize>,
-    /// Host: world spawns being made now (creates nest), and the ones made
-    /// inside another's create, taken after it.
-    world_depth: u32,
-    world_pending: Vec<(usize, u16, Value)>,
-    /// Host: `oSpawner` (its family stays each game's own), once looked up.
-    spawner_root: Option<u32>,
-    spawner_looked_up: bool,
-    /// Client: objects that arrived as dependencies.
-    pub kinds: HashSet<u32>,
-    /// Client: dependency copies (net id, id), ticked by the run step.
-    pub client: Vec<(NetId, Value)>,
-    /// Client: they are being ticked now (at the run step), so none rides
-    /// its leader's last tick (`put_back::plan`).
-    pub client_ticking: bool,
-}
-
-impl Deps {
-    /// A new run.
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-}
 
 /// An instance id as a number (ids are refs or numbers).
 fn id_number(v: &Value) -> Option<f64> {
@@ -123,7 +82,7 @@ impl WorldHooks {
             .map_or_default(|o| o.local_roots.clone());
         let o = u32::from(obj);
         let e = self
-            .class_of(call, o, true)
+            .class_of(call, o)
             .is_some_and(Class::may_go_with_an_enemy)
             && !roots.iter().any(|&r| self.ancestor(call, o, Some(r)))
             && !self.player_family(call, o);
@@ -133,7 +92,7 @@ impl WorldHooks {
 
     /// Whether the instance `id` is player-side by the mirror's rule (no
     /// mirror linked: not).
-    fn mirror_player_side(&self, call: &Call<'_>, id: &Value) -> bool {
+    pub(super) fn mirror_player_side(&self, call: &Call<'_>, id: &Value) -> bool {
         let Some(side) = self.shot.side.get() else {
             return false;
         };
@@ -177,24 +136,17 @@ impl WorldHooks {
         };
         let mut key = None;
         let _ = call.with(&id, |inst, _| key = Some(inst.key()));
-        let Some(key) = key else { return };
+        let (Some(addr), Some(stamp)) = (key, crate::ids::id_number(&id)) else {
+            return;
+        };
         let mut st = self.lock();
         let frame = st.frame;
-        st.deps
-            .makers
-            .retain(|_, m| frame.saturating_sub(m.3) < 600);
-        st.deps
-            .makers
-            .insert(key, (maker.0, maker.1, maker.2, frame));
+        st.deps.note_maker(InstKey { addr, stamp }, maker, frame);
     }
 
-    /// Host: the non-enemy that made the enemy at `key`, if one did (taken).
-    pub(super) fn take_maker(&self, key: usize) -> Option<(usize, u16, Value)> {
-        self.lock()
-            .deps
-            .makers
-            .remove(&key)
-            .map(|m| (m.0, m.1, m.2))
+    /// Host: the non-enemy that made the enemy `inst`, if one did (taken).
+    pub(super) fn take_maker(&self, inst: InstKey) -> Option<Maker> {
+        self.lock().deps.take_maker(inst)
     }
 
     /// Host: take the dependencies among `refs` (what a capture found not
@@ -217,18 +169,22 @@ impl WorldHooks {
             if id_number(id).is_none_or(|n| n <= mark) {
                 continue;
             }
+            let Some(stamp) = crate::ids::id_number(id) else {
+                continue;
+            };
+            let inst = InstKey { addr: *key, stamp };
             // Player-side by the mirror's rule: the mirror draws it on the
             // partner's screen already.
             if self.mirror_player_side(call, id) {
                 continue;
             }
-            self.lock().deps.host.insert(*key, id.clone());
+            self.lock().deps.add_dependency(inst, id.clone());
             // As its own tick would: tracked, spawn and first state queued.
-            let _ = call.with(id, |inst, _| self.host_tick(&inst));
+            let _ = call.with(id, |i, _| self.host_tick(&i));
             if self.lock().host.is_tracked(*key) {
                 taken += 1;
             } else {
-                self.lock().deps.host.remove(key);
+                self.lock().deps.forget_dependency(inst);
             }
         }
         taken
@@ -240,27 +196,21 @@ impl WorldHooks {
         if self.lock().frozen {
             return;
         }
-        let deps: Vec<(usize, Value)> = self
-            .lock()
-            .deps
-            .host
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
+        let deps = self.lock().deps.dependencies();
         for (_, id) in &deps {
             let _ = call.with(id, |inst, _| self.host_tick(&inst));
         }
         let mut st = self.lock();
-        for (key, _) in deps {
-            if !st.host.is_tracked(key) {
-                st.deps.host.remove(&key);
+        let st = &mut *st;
+        for (inst, _) in deps {
+            if !st.host.is_tracked_instance(inst) {
+                st.deps.forget_dependency(inst);
             }
         }
-        // Untracked world spawns are forgotten too: a key is an address the
-        // game reuses for later instances.
-        let st = &mut *st;
+        // Untracked world spawns are forgotten too, to keep the table small.
         let host = &st.host;
-        st.deps.world.retain(|k| host.is_tracked(*k));
+        st.deps
+            .keep_world_spawns(|inst| host.is_tracked_instance(inst));
     }
 
     /// Client: a dependency copy was made.
@@ -310,11 +260,10 @@ impl WorldHooks {
             return false;
         };
         let waves = self.lock().objects.as_ref().and_then(|o| o.waves);
-        let nested = self.lock().deps.world_depth > 0;
+        let nested = self.lock().deps.world_depth.inside();
         let by_world = nested
             || call.instance().is_some_and(|c| {
-                self.lock().deps.world.contains(&c.key())
-                    || (waves.is_some() && super::object_of(&c) == waves)
+                self.is_world_spawn(&c) || (waves.is_some() && super::object_of(&c) == waves)
             });
         if !by_world || !self.dep_eligible(call, o) || self.is_spawner(call, obj) {
             return false;
@@ -322,8 +271,25 @@ impl WorldHooks {
         if super::death_fx::dying_world_spawn() {
             return false;
         }
-        self.lock().deps.world_depth += 1;
+        self.lock()
+            .deps
+            .world_depth
+            .enter("the host's world-spawn create depth");
         true
+    }
+
+    /// Host: whether `inst` is a world spawn. Its id is read only when one
+    /// is noted at its address.
+    fn is_world_spawn(&self, inst: &ndml_sdk::Instance<'_>) -> bool {
+        let addr = inst.key();
+        let Some(noted) = self.lock().deps.world_spawn_at(addr) else {
+            return false;
+        };
+        inst.builtin_value(super::names::builtin_var::ID)
+            .ok()
+            .as_ref()
+            .and_then(crate::ids::id_number)
+            == Some(noted)
     }
 
     fn is_spawner(&self, call: &Call<'_>, obj: u32) -> bool {
@@ -341,11 +307,7 @@ impl WorldHooks {
     /// Host, after a world spawn's create: taken as a dependency (one made
     /// inside another's create after that one, so its maker comes first).
     pub(super) fn world_spawn_after(&self, call: &Call<'_>) {
-        let depth = {
-            let mut st = self.lock();
-            st.deps.world_depth = st.deps.world_depth.saturating_sub(1);
-            st.deps.world_depth
-        };
+        let depth = self.lock().deps.world_depth.leave();
         let made = call
             .result()
             .filter(super::classify::is_instance)
@@ -370,7 +332,11 @@ impl WorldHooks {
         }
         let pending = std::mem::take(&mut self.lock().deps.world_pending);
         for (key, obj, id) in made.into_iter().chain(pending) {
-            self.lock().deps.world.insert(key);
+            if let Some(stamp) = crate::ids::id_number(&id) {
+                self.lock()
+                    .deps
+                    .note_world_spawn(InstKey { addr: key, stamp });
+            }
             self.take_deps(call, &[(key, obj, id)]);
         }
     }

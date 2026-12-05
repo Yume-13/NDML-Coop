@@ -40,15 +40,19 @@ pub mod classify;
 pub mod client;
 pub mod color;
 pub mod config;
+pub mod dep_tables;
 pub mod emerge;
 pub mod entities;
 pub mod glue;
 pub mod host;
 pub mod lifecycle;
+pub mod marks;
 pub mod names;
+pub mod phase;
 pub mod present;
 pub mod put_back;
 pub mod repl;
+pub mod run_tables;
 pub mod shots;
 pub mod standin;
 pub mod state;
@@ -72,63 +76,111 @@ use color::ColorSync;
 pub enum Routed {
     /// For the shared world.
     World(Message),
+    /// For the mirror: from whom, and whether it is a pose (a `MirrorFrame`).
+    Mirror {
+        from: PeerId,
+        pose: bool,
+        msg: Message,
+    },
     /// A partner's colour.
     Color(PeerId, Option<u32>),
     /// For the session (`Core`). A `Disconnected` also reports its loss kind.
     Session(Event, Option<Loss>),
 }
 
-/// Sort one event.
+/// Sort one event. Every message is named, so a new message needs a consumer.
 #[must_use]
+#[warn(clippy::wildcard_enum_match_arm)]
 pub fn route(ev: Event) -> Routed {
-    match ev {
-        Event::Message {
-            msg: Message::PlayerColor { peer, color },
-            ..
-        } => Routed::Color(peer, color),
-        Event::Message { msg, .. }
-            if matches!(
-                msg,
-                Message::EnemySpawn(_)
-                    | Message::EnemySnapshot(_)
-                    | Message::Despawn { .. }
-                    | Message::WaveState { .. }
-                    | Message::WorldResync { .. }
-                    | Message::EnemyLook { .. }
-                    | Message::SpawnMarker(_)
-                    | Message::DamageReport(_)
-                    | Message::DamageAck(_)
-                    | Message::KillRefused { .. }
-                    | Message::StateNames(_)
-                    | Message::InstanceStateIx(_)
-                    | Message::EnemySnapshotFine(_)
-                    | Message::WorldView(_)
-                    | Message::WorldCall(_)
-                    | Message::Asleep { .. }
-                    | Message::WorldInputs(_)
-                    | Message::Status(_)
-                    | Message::AreaState(_)
-                    | Message::OrbSpawn { .. }
-                    | Message::OrbCollect { .. }
-                    | Message::PickupShared { .. }
-                    | Message::ShotFire(_)
-                    | Message::ShotGone(_)
-                    | Message::ShotState(_)
-                    | Message::ShotSteer(_)
-                    | Message::AimThings(_)
-                    | Message::CoverState(_)
-                    | Message::LitStates(_)
-                    | Message::LureState(_)
-                    | Message::OnDeath(_)
-            ) =>
-        {
-            Routed::World(msg)
-        }
+    let (from, msg) = match ev {
+        Event::Message { from, msg } => (from, msg),
         Event::Disconnected { reason, .. } => {
             let loss = Loss::of(reason);
-            Routed::Session(ev, Some(loss))
+            return Routed::Session(ev, Some(loss));
         }
-        other => Routed::Session(other, None),
+        Event::Connected { .. } | Event::Refused { .. } => return Routed::Session(ev, None),
+    };
+    match msg {
+        Message::PlayerColor { peer, color } => Routed::Color(peer, color),
+        msg @ Message::MirrorFrame(_) => Routed::Mirror {
+            from,
+            pose: true,
+            msg,
+        },
+        msg @ (Message::MirrorLooks(_) | Message::MirrorLeaders(_) | Message::MirrorDraw(_)) => {
+            Routed::Mirror {
+                from,
+                pose: false,
+                msg,
+            }
+        }
+        msg @ (Message::EnemySpawn(_)
+        | Message::EnemySnapshot(_)
+        | Message::Despawn { .. }
+        | Message::WaveState { .. }
+        | Message::WorldResync { .. }
+        | Message::EnemyLook { .. }
+        | Message::SpawnMarker(_)
+        | Message::DamageReport(_)
+        | Message::DamageAck(_)
+        | Message::KillRefused { .. }
+        | Message::StateNames(_)
+        | Message::InstanceStateIx(_)
+        | Message::EnemySnapshotFine(_)
+        | Message::WorldView(_)
+        | Message::WorldCall(_)
+        | Message::Asleep { .. }
+        | Message::WorldInputs(_)
+        | Message::Status(_)
+        | Message::AreaState(_)
+        | Message::OrbSpawn { .. }
+        | Message::OrbCollect { .. }
+        | Message::PickupShared { .. }
+        | Message::ShotFire(_)
+        | Message::ShotGone(_)
+        | Message::ShotState(_)
+        | Message::ShotSteer(_)
+        | Message::AimThings(_)
+        | Message::CoverState(_)
+        | Message::LitStates(_)
+        | Message::LureState(_)
+        | Message::OnDeath(_)) => Routed::World(msg),
+        msg @ (Message::Hello(_)
+        | Message::Welcome { .. }
+        | Message::PlayerState(_)
+        | Message::Damage { .. }
+        | Message::XpState { .. }
+        | Message::Pause { .. }
+        | Message::Unpause { .. }
+        | Message::UpgradeOpen { .. }
+        | Message::UpgradeDone { .. }
+        | Message::Downed { .. }
+        | Message::Respawned { .. }
+        | Message::RunStart { .. }
+        | Message::Go { .. }
+        | Message::RunRefused { .. }
+        | Message::PlayerLook(_)
+        | Message::GameOver
+        | Message::ReportInfo(_)
+        | Message::ReportMark(_)
+        | Message::ReportDigest(_)
+        | Message::ReportTransfer(_)
+        | Message::PlayerLookFrame(_)
+        | Message::ScoreState { .. }
+        | Message::SingularityEntered(_)
+        | Message::SingularityCatch(_)
+        | Message::SessionSettings { .. }
+        | Message::RunLeft { .. }
+        | Message::RunRules { .. }
+        | Message::RulesState(_)
+        | Message::Ready { .. }
+        | Message::UpgradeChoosing { .. }
+        | Message::StartCount { .. }
+        // Retired: no game sends them; the session ignores them.
+        | Message::Retired4
+        | Message::Retired27
+        | Message::Retired28
+        | Message::Retired64) => Routed::Session(Event::Message { from, msg }, None),
     }
 }
 
@@ -189,10 +241,48 @@ mod tests {
     use ndml_net::endpoint::DisconnectReason;
     use ndml_net::msg::DespawnCause;
 
+    /// Every message reaches exactly one consumer, unchanged.
+    #[test]
+    fn every_message_reaches_one_consumer_whole() {
+        let from = PeerId(1);
+        for msg in ndml_net::exemplars::all_messages() {
+            let ev = Event::Message {
+                from,
+                msg: msg.clone(),
+            };
+            let back = match route(ev) {
+                Routed::World(m) | Routed::Mirror { msg: m, .. } => m,
+                Routed::Color(peer, color) => Message::PlayerColor { peer, color },
+                Routed::Session(Event::Message { from: f, msg: m }, None) if f == from => m,
+                Routed::Session(ev, loss) => panic!("{ev:?}, {loss:?}"),
+            };
+            assert_eq!(back, msg);
+        }
+    }
+
     #[test]
     fn routing() {
         let from = PeerId::HOST;
         let m = |msg| Event::Message { from, msg };
+        // The mirror's own messages go to its inbox.
+        for msg in ndml_net::exemplars::all_messages() {
+            let mirror = matches!(
+                msg,
+                Message::MirrorFrame(_)
+                    | Message::MirrorLooks(_)
+                    | Message::MirrorLeaders(_)
+                    | Message::MirrorDraw(_)
+            );
+            let pose = matches!(msg, Message::MirrorFrame(_));
+            let routed = route(m(msg));
+            assert_eq!(matches!(routed, Routed::Mirror { .. }), mirror);
+            if let Routed::Mirror {
+                from: f, pose: p, ..
+            } = routed
+            {
+                assert_eq!((f, p), (from, pose), "from whom, and a pose or not");
+            }
+        }
         assert!(matches!(
             route(m(Message::Despawn {
                 net_id: 1,

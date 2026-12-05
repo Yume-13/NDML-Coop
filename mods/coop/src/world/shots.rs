@@ -40,6 +40,8 @@ use ndml_net::msg::PeerId;
 use ndml_net::shots::{FiredShot, ShotEnd, SteerChange, cause, steer};
 use ndml_sdk::Value;
 
+use crate::ids::KeyMap;
+
 /// How a function that can end a shared shot is treated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndClass {
@@ -467,8 +469,8 @@ pub struct HostShots {
     next: u32,
     /// Family shots made since the last read.
     pub born: Vec<Born>,
-    /// Live shared shots by key.
-    pub live: HashMap<usize, HostShot>,
+    /// Live shared shots by address, stamped with the shot id.
+    pub live: KeyMap<u32, HostShot>,
     /// The joining view (rect, when it arrived).
     pub view: Option<(Rect, Instant)>,
     /// The batch being read now, by key, with the ids it was given
@@ -489,7 +491,7 @@ pub struct HostShots {
 impl HostShots {
     /// What the live shot at `key` steers at now: queue a change.
     pub fn steer_now(&mut self, key: usize, now_ms: u32, s: u8) {
-        if let Some(shot) = self.live.get_mut(&key)
+        if let Some((_, shot)) = self.live.at_mut(key)
             && shot.steer != s
         {
             shot.steer = s;
@@ -510,15 +512,15 @@ impl HostShots {
     /// The shared shot at `key`.
     #[must_use]
     pub fn shared(&self, key: usize) -> bool {
-        self.live.contains_key(&key) || self.born.iter().any(|b| b.key == key)
+        self.live.contains(key) || self.born.iter().any(|b| b.key == key)
     }
 
     /// The shot id of the shared shot or wind-up at `key`: a live one's, or
     /// one given now to a birth not read yet (its read keeps it), so that a
     /// birth read first can name it ([`ndml_net::shots::FiredShot::links`]).
     pub fn sid_for(&mut self, key: usize) -> Option<u32> {
-        if let Some(s) = self.live.get(&key) {
-            return Some(s.id);
+        if let Some(sid) = self.live.stamp(key) {
+            return Some(sid);
         }
         if let Some(&sid) = self.reading.get(&key) {
             return Some(sid);
@@ -535,7 +537,7 @@ impl HostShots {
     /// The player the live shared shot at `key` goes after.
     #[must_use]
     pub fn target_of(&self, key: usize) -> Option<Option<PeerId>> {
-        self.live.get(&key).map(|s| s.target)
+        self.live.at(key).map(|(_, s)| s.target)
     }
 
     /// The joining view and its age at `now`.
@@ -545,9 +547,32 @@ impl HostShots {
             .map(|(r, at)| (r, now.saturating_duration_since(at)))
     }
 
-    /// A shot ended: queue its end.
-    pub fn end(&mut self, key: usize, time_ms: u32, cause: u8) -> Option<u32> {
-        let s = self.live.remove(&key)?;
+    /// A shot read and sent: live at its address. A live entry of another
+    /// instance there is a shot gone before the sweep saw it: its end goes now.
+    pub fn go_live(&mut self, key: usize, shot: HostShot, time_ms: u32) {
+        let same = |a: &Value, b: &Value| {
+            crate::ids::id_number(a).is_some()
+                && crate::ids::id_number(a) == crate::ids::id_number(b)
+        };
+        let value = shot.value.clone();
+        if let Some((sid, old)) = self.live.insert(key, shot.id, shot)
+            && !same(&old.value, &value)
+        {
+            self.ends.push(ShotEnd {
+                id: sid,
+                time_ms,
+                cause: cause::UNKNOWN,
+            });
+        }
+    }
+
+    /// The shot at `key` ended: queue its end. `sid` names the shot when the
+    /// caller holds its id; `None` takes the one at `key` now.
+    pub fn end(&mut self, key: usize, sid: Option<u32>, time_ms: u32, cause: u8) -> Option<u32> {
+        let s = match sid {
+            Some(sid) => self.live.remove(key, sid)?,
+            None => self.live.take(key)?.1,
+        };
         self.ends.push(ShotEnd {
             id: s.id,
             time_ms,
@@ -562,10 +587,10 @@ impl HostShots {
         let key = self
             .live
             .iter()
-            .find(|(_, s)| s.id == end.id)
-            .map(|(k, _)| *k);
+            .find(|(_, sid, _)| *sid == end.id)
+            .map(|(k, _, _)| k);
         let key = key?;
-        let s = self.live.remove(&key)?;
+        let s = self.live.remove(key, end.id)?;
         // Forwarded to the other joining games (the reporter finds it gone).
         self.ends.push(ShotEnd {
             id: end.id,
@@ -586,7 +611,7 @@ impl HostShots {
         let mut again: Vec<Born> = self
             .live
             .drain()
-            .map(|(key, s)| Born {
+            .map(|(key, _, s)| Born {
                 key,
                 value: s.value,
                 object: s.object,
@@ -693,8 +718,9 @@ pub struct ClientShots {
     pub steer_due: BTreeMap<(u32, u32), u8>,
     /// Shots made here, by id; and id by key.
     pub made: HashMap<u32, MadeShot>,
-    /// Shot id by instance key.
-    pub by_key: HashMap<usize, u32>,
+    /// Shot id by address, stamped with the id: a newer shot can be made at
+    /// an address before the older shot's end is applied.
+    pub by_key: crate::ids::KeyMap<u32>,
     /// Ids ended here by this game's own player (reported).
     pub reported: HashSet<u32>,
     /// Scratch shots (key, id) made this frame.
@@ -795,7 +821,7 @@ impl ClientShots {
         target: Option<PeerId>,
         steer: u8,
     ) {
-        self.by_key.insert(key, id);
+        self.by_key.insert(key, id, ());
         self.made.insert(
             id,
             MadeShot {
@@ -826,8 +852,8 @@ impl ClientShots {
     #[must_use]
     pub fn shared(&self, key: usize) -> Option<&MadeShot> {
         self.by_key
-            .get(&key)
-            .and_then(|id| self.made.get(id))
+            .stamp(key)
+            .and_then(|id| self.made.get(&id))
             .filter(|m| m.gone_at.is_none())
     }
 
@@ -838,7 +864,7 @@ impl ClientShots {
         let Some(m) = self.made.get_mut(&id) else {
             return;
         };
-        self.by_key.remove(&m.key);
+        self.by_key.remove(m.key, id);
         match cause {
             Some(c @ (cause::PLAYER | cause::CHANGED)) => {
                 self.made.remove(&id);
@@ -856,7 +882,7 @@ impl ClientShots {
     /// The host's end of a made shot: the instance to remove (if still here).
     pub fn apply_end(&mut self, id: u32) -> Option<Value> {
         let m = self.made.remove(&id)?;
-        self.by_key.remove(&m.key);
+        self.by_key.remove(m.key, id);
         if m.gone_at.is_some() {
             return None;
         }
@@ -947,7 +973,7 @@ mod tests {
     #[test]
     fn the_hosts_steer_word_reaches_a_shot_at_its_shown_time() {
         let mut h = HostShots::default();
-        h.live.insert(
+        h.go_live(
             9,
             HostShot {
                 id: 4,
@@ -956,6 +982,7 @@ mod tests {
                 target: Some(PeerId(0)),
                 steer: steer::UNKNOWN,
             },
+            0,
         );
         h.steer_now(9, 100, steer::PLAYER);
         h.steer_now(9, 110, steer::PLAYER);
@@ -990,7 +1017,7 @@ mod tests {
         c.gone_here(3, 100, 100, Some(cause::PLAYER));
         assert_eq!(c.target_of(30), None, "gone");
         let mut h = HostShots::default();
-        h.live.insert(
+        h.go_live(
             9,
             HostShot {
                 id: 1,
@@ -999,9 +1026,10 @@ mod tests {
                 target: Some(PeerId(0)),
                 steer: 0,
             },
+            0,
         );
         assert_eq!(h.target_of(9), Some(Some(PeerId(0))));
-        h.end(9, 10, cause::WORLD);
+        h.end(9, None, 10, cause::WORLD);
         assert_eq!(h.target_of(9), None);
     }
 
@@ -1240,13 +1268,64 @@ mod tests {
         assert!(c.apply_end(7).is_none());
     }
 
+    /// An older shot's late end leaves a newer shot made at its address
+    /// shared.
+    #[test]
+    fn an_older_shots_late_end_leaves_a_newer_shot_at_its_address() {
+        let mut c = ClientShots::default();
+        c.made(1, 50, Value::Real(1.0), 7);
+        c.gone_here(1, 4000, 4100, Some(cause::OWN));
+        c.made(2, 50, Value::Real(2.0), 7);
+        assert!(c.apply_end(1).is_none(), "gone here already");
+        assert_eq!(c.shared(50).map(|m| m.id), Some(2), "the host's late end");
+        // The address reused before the older one's end was noticed here.
+        c.made(3, 60, Value::Real(3.0), 7);
+        c.made(4, 60, Value::Real(4.0), 7);
+        c.gone_here(3, 4200, 4300, None);
+        assert_eq!(c.shared(60).map(|m| m.id), Some(4), "the sweep's notice");
+        assert_eq!(c.apply_end(3), None);
+        assert_eq!(c.shared(60).map(|m| m.id), Some(4));
+        assert_eq!(c.apply_end(4), Some(Value::Real(4.0)));
+        assert!(c.shared(60).is_none(), "its own end");
+    }
+
+    /// Host: a shot born at the address of a live shared shot that the sweep
+    /// has not found gone yet ends that shot at once.
+    #[test]
+    fn a_shot_born_at_a_live_shots_address_ends_that_shot() {
+        let shot = |id: u32, v: f64| HostShot {
+            id,
+            value: Value::Real(v),
+            object: 7,
+            target: None,
+            steer: 0,
+        };
+        let mut h = HostShots::default();
+        h.go_live(50, shot(1, 100.0), 1000);
+        assert!(h.ends.is_empty());
+        h.go_live(50, shot(2, 101.0), 1016);
+        assert_eq!(
+            h.ends,
+            vec![ShotEnd {
+                id: 1,
+                time_ms: 1016,
+                cause: cause::UNKNOWN
+            }]
+        );
+        assert_eq!(h.live.stamp(50), Some(2), "the newer one is live");
+        // The same instance sent again: nothing ends.
+        h.ends.clear();
+        h.go_live(50, shot(3, 101.0), 1032);
+        assert!(h.ends.is_empty());
+    }
+
     #[test]
     fn the_host_queues_ends_and_takes_reports_once() {
         let mut h = HostShots::default();
         let a = h.next_id();
         let b = h.next_id();
         assert!(a != 0 && b != a);
-        h.live.insert(
+        h.go_live(
             1,
             HostShot {
                 id: a,
@@ -1255,8 +1334,9 @@ mod tests {
                 target: None,
                 steer: 0,
             },
+            0,
         );
-        h.live.insert(
+        h.go_live(
             2,
             HostShot {
                 id: b,
@@ -1265,10 +1345,11 @@ mod tests {
                 target: None,
                 steer: 0,
             },
+            0,
         );
         assert!(h.shared(1));
-        assert_eq!(h.end(1, 500, cause::WORLD), Some(a));
-        assert_eq!(h.end(1, 500, cause::WORLD), None, "once");
+        assert_eq!(h.end(1, None, 500, cause::WORLD), Some(a));
+        assert_eq!(h.end(1, Some(a), 500, cause::WORLD), None, "once");
         let r = h.report(ShotEnd {
             id: b,
             time_ms: 480,
@@ -1308,7 +1389,7 @@ mod tests {
         assert_eq!(h.sid_for(9), None, "not shared");
         h.reading.insert(9, 31);
         assert_eq!(h.sid_for(9), Some(31), "in the batch being read");
-        h.live.insert(
+        h.go_live(
             4,
             HostShot {
                 id: 77,
@@ -1317,6 +1398,7 @@ mod tests {
                 target: None,
                 steer: 0,
             },
+            0,
         );
         assert_eq!(h.sid_for(4), Some(77));
     }
@@ -1350,7 +1432,7 @@ mod tests {
     fn a_resync_sends_every_live_shot_again_and_drops_what_the_dead_link_held() {
         let mut h = HostShots::default();
         let a = h.next_id();
-        h.live.insert(
+        h.go_live(
             5,
             HostShot {
                 id: a,
@@ -1359,6 +1441,7 @@ mod tests {
                 target: Some(PeerId(1)),
                 steer: 0,
             },
+            0,
         );
         h.fires.push(fired(a, 100));
         h.ends.push(ShotEnd {

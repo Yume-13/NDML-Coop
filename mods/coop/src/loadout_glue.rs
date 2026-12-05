@@ -128,7 +128,8 @@ fn hook_or_warn(name: &str, r: Result<(), Error>) {
 /// `ini_write_bool` calls skipped during the applied start (for its log).
 static SKIPPED_WRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Every hook the mod failed to register (`lib.rs` reports its own here).
+/// Every hook the mod failed to register (`lib.rs` and the rules report
+/// theirs here).
 static FAILED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// A hook that did not register.
@@ -224,10 +225,14 @@ pub(crate) fn register(ctx: &ModContext, shared: &Arc<Shared>) {
     hook_or_warn(
         names::INI_WRITE_BOOL,
         ctx.hook_before(names::INI_WRITE_BOOL, move |call| {
-            if s.lock().loadout.skip_writes() {
-                call.skip_original();
-                SKIPPED_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            // Fails closed while the host's settings may be in the flags.
+            let held = || s.flags.rules_held();
+            crate::hook_safety::fail_closed(call, names::INI_WRITE_BOOL, held, |call| {
+                if s.lock().loadout.skip_writes() {
+                    call.skip_original();
+                    SKIPPED_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
         }),
     );
     let s = Arc::clone(shared);
@@ -431,8 +436,9 @@ fn label_after(call: &Call<'_>, swapped: Vec<(Variable, Value)>) {
     }
 }
 
-/// Strings put aside and not put back go back.
-fn restore_label(call: &Call<'_>) {
+/// Strings put aside and not put back go back (the next draw, and the frame
+/// boundary).
+pub(crate) fn restore_label(call: &Call<'_>) {
     let pending = LABEL_PENDING
         .lock()
         .ok()
@@ -1049,7 +1055,8 @@ fn partner_or_last(c: &crate::Coop) -> String {
 /// A new game screen frame: the network pump; the host's picks out; the
 /// joining game's hold, waiting start and bar line.
 fn step(call: &mut Call<'_>, s: &Shared, h: &Handles) {
-    restore_label(call);
+    // Per-call state back at rest, the strings a draw put aside included.
+    crate::hook_safety_glue::frame_boundary(call, s);
     let now = std::time::Instant::now();
     let Some(me) = call.instance() else { return };
     strobe(&me, s, h);

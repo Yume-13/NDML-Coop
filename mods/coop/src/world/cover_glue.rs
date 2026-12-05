@@ -81,8 +81,6 @@ pub(super) struct CoverGlue {
     sent_frame: u64,
     /// The partners' facts.
     partners: HashMap<PeerId, CoverState>,
-    /// Drone proxies by (owner, key): the frame each was first seen.
-    seen: HashMap<(PeerId, u16), u64>,
 }
 
 impl CoverGlue {
@@ -90,7 +88,6 @@ impl CoverGlue {
     pub(super) fn clear(&mut self) {
         self.sent = None;
         self.partners.clear();
-        self.seen.clear();
     }
 }
 
@@ -245,20 +242,18 @@ impl WorldHooks {
                 .any(|c| c.peer == p && c.shield_up && !c.shielded_drones)
         };
         let arc_on = |p: PeerId| partners.iter().any(|c| c.peer == p && c.arc_barrier);
-        let frame = self.lock().frame;
         let proxies = (links.proxies_of)(&[o.bastion, o.drone]);
         let mut covered = false;
-        for (owner, key, obj, id) in proxies {
-            let drone = obj == o.drone;
+        for p in proxies {
+            let drone = p.object == o.drone;
             if drone {
-                let first = *self.lock().cover.seen.entry((owner, key)).or_insert(frame);
-                if !arc_on(owner) || frame.saturating_sub(first) < DRONE_AGE {
+                if !arc_on(p.owner) || p.age < DRONE_AGE {
                     continue;
                 }
-            } else if !bastion_on(owner) {
+            } else if !bastion_on(p.owner) {
                 continue;
             }
-            let shape = proxy_box(call, h, &id);
+            let shape = proxy_box(call, h, &p.id);
             let on = shape
                 .as_ref()
                 .is_some_and(|b| b.crosses((bx, by), (sx, sy)));

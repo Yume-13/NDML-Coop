@@ -303,6 +303,16 @@ pub const UPGRADE_PIECES: [&str; 6] = [
     "oTutorialBanish",
     "oTutorialDecline",
 ];
+/// The upgrade objects' follow-up timers: the alarms after `Alarm_0` of an
+/// upgrade object (`m*`, `g*`). They run frames after the screen closes: the
+/// Challenger's spawn and the first-time tutorials of Blink, Stabilize and
+/// Strafe.
+pub const UPGRADE_FOLLOW_UPS: [&str; 4] = [
+    "gml_Object_mChallenger_Alarm_1",
+    "gml_Object_mBlink_Alarm_1",
+    "gml_Object_mStabilization_Alarm_1",
+    "gml_Object_mStrafe_Alarm_1",
+];
 
 /// Variables the session rules read or write.
 pub mod rules_var {
@@ -377,4 +387,7 @@ pub mod rules_fn {
     pub const DS_LIST_FIND_INDEX: &str = "ds_list_find_index";
     /// The respawn's fly-in: `event_perform(ev_alarm, 3)` as `oPlayer`.
     pub const EVENT_PERFORM: &str = "event_perform";
+    /// An upgrade's follow-up timer set again while the card is held
+    /// ([`super::UPGRADE_FOLLOW_UPS`]).
+    pub const ALARM_SET: &str = "alarm_set";
 }

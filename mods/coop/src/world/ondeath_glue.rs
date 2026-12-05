@@ -51,7 +51,10 @@ use ndml_sdk::{Call, Instance, ModContext, Script, Value, Variable};
 
 use super::{ROLE_CLIENT, ROLE_HOST, WorldHooks};
 use crate::damage::fx;
+use crate::hook_safety::CallDepth;
 
+/// The lend depth's name in the warning when it is left raised.
+const LEND_DEPTH: &str = "the host's on-death lend depth";
 /// The parts' bits are sent again this often (frames) without a change.
 const RESEND_EVERY: u64 = 120;
 /// A given part or a part played here is forgotten after this many running
@@ -74,9 +77,9 @@ static POWERS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// A lend of one part's flag on the host: death paths running with it, and
 /// the value to put back after the outermost.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 struct Lend {
-    depth: u32,
+    depth: CallDepth,
     saved: f64,
 }
 
@@ -142,7 +145,7 @@ struct Counts {
 
 impl OnDeathGlue {
     pub(super) fn clear(&mut self) {
-        let lent = self.lent;
+        let lent = std::mem::take(&mut self.lent);
         *self = Self::default();
         // A lend is put back by its death path's after-hook, not forgotten.
         self.lent = lent;
@@ -220,16 +223,14 @@ impl WorldHooks {
         Some(bits)
     }
 
-    /// Run step: this game's parts to the partners; a lend left by a death
-    /// path that never came back put back; old entries forgotten.
-    pub(super) fn ondeath_run_step(&self, call: &Call<'_>, me: PeerId) -> Vec<Message> {
-        let Some(ph) = PH.get() else {
-            return Vec::new();
-        };
+    /// The frame boundary: a lend whose death path's after-hook never ran is
+    /// put back.
+    pub(crate) fn rest_lends(&self, call: &Call<'_>) {
+        let Some(ph) = PH.get() else { return };
         let stuck: Vec<(usize, f64)> = {
             let st = self.lock();
             (st.ondeath.lent.iter().enumerate())
-                .filter(|(_, l)| l.depth > 0)
+                .filter(|(_, l)| l.depth.inside())
                 .map(|(i, l)| (i, l.saved))
                 .collect()
         };
@@ -238,7 +239,7 @@ impl WorldHooks {
                 self.powers_set(call, h.flag, saved);
             }
             let mut st = self.lock();
-            st.ondeath.lent[i].depth = 0;
+            st.ondeath.lent[i].depth.rest();
             st.ondeath.counts[i].stuck_lends += 1;
             if st.ondeath.counts[i].stuck_lends == 1 {
                 log::warn!(
@@ -246,6 +247,13 @@ impl WorldHooks {
                 );
             }
         }
+    }
+
+    /// Run step: this game's parts to the partners; old entries forgotten.
+    pub(super) fn ondeath_run_step(&self, call: &Call<'_>, me: PeerId) -> Vec<Message> {
+        let Some(ph) = PH.get() else {
+            return Vec::new();
+        };
         let has = self.own_parts(call, ph);
         let mut st = self.lock();
         let frame = st.frame;
@@ -311,10 +319,10 @@ impl WorldHooks {
         for (i, h) in ph.iter().enumerate().filter(|(_, h)| h.lend) {
             let bit = 1u8 << i;
             {
-                let mut st = self.lock();
-                let l = &mut st.ondeath.lent[i];
-                if l.depth > 0 {
-                    l.depth += 1;
+                let st = self.lock();
+                let l = &st.ondeath.lent[i];
+                if l.depth.inside() {
+                    l.depth.enter(LEND_DEPTH);
                     lent |= bit;
                     continue;
                 }
@@ -329,10 +337,9 @@ impl WorldHooks {
                 continue;
             }
             let mut st = self.lock();
-            st.ondeath.lent[i] = Lend {
-                depth: 1,
-                saved: now,
-            };
+            let l = &mut st.ondeath.lent[i];
+            l.depth.enter(LEND_DEPTH);
+            l.saved = now;
             lent |= bit;
         }
         lent
@@ -349,13 +356,12 @@ impl WorldHooks {
                 continue;
             }
             let saved = {
-                let mut st = self.lock();
-                let l = &mut st.ondeath.lent[i];
-                if l.depth == 0 {
+                let st = self.lock();
+                let l = &st.ondeath.lent[i];
+                if !l.depth.inside() {
                     continue;
                 }
-                l.depth -= 1;
-                (l.depth == 0).then_some(l.saved)
+                (l.depth.leave() == 0).then_some(l.saved)
             };
             if let Some(saved) = saved {
                 self.powers_set(call, h.flag, saved);
@@ -387,7 +393,7 @@ impl WorldHooks {
                 }
                 // A copy dying by the host's word: the host's word says
                 // whose it is (played as the copy dies, before this event).
-                if st.copy_deaths > 0 {
+                if st.copy_deaths.inside() {
                     drop(st);
                     call.skip_original();
                     let _ = call.set_return(0.0);
@@ -444,7 +450,7 @@ impl WorldHooks {
             (
                 st.host.net_id(key),
                 st.host.damager_at(key),
-                st.ondeath.lent[i].depth > 0,
+                st.ondeath.lent[i].depth.inside(),
                 st.ondeath.with(part),
                 host,
                 downs,

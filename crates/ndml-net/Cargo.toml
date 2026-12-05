@@ -8,6 +8,10 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# `exemplars` for other crates' tests, turned on only by a dev-dependency.
+test-support = []
+
 [dependencies]
 serde.workspace = true
 postcard.workspace = true

@@ -38,6 +38,8 @@ use ndml_net::interp::Vec2;
 use ndml_net::msg::{DespawnCause, EnemySpawn, Message, NetId, PeerId, SpawnMarker};
 use ndml_sdk::{Builtin, Call, Error, Instance, ModContext, Script, Value, Variable};
 
+use crate::ids::InstKey;
+
 use super::WorldSettings;
 use super::classify::{self, Class, is_instance, object_index};
 use super::client::{self, ClientWorld, Removal, Tick};
@@ -47,8 +49,10 @@ use super::lifecycle::{LifeInput, Lifecycle, Loss, Role, Transition};
 use super::names::{self, builtin_fn as bf, builtin_var as bv, var};
 use super::present::{self, PartnerView};
 use super::put_back;
+use super::run_tables::RunTables;
 use super::target::Player;
 use crate::game::{info_once, warn_once};
+use crate::hook_safety::CallDepth;
 use crate::overlay::Line;
 use crate::player::sprite_value;
 use crate::render::{DrawItem, Gui, View};
@@ -313,6 +317,8 @@ struct Objects {
     /// `oEffect` and `oEffectPooled` (the wind-up rule, `windup.rs`).
     effect: Option<u32>,
     pooled: Option<u32>,
+    /// Effects that make an enemy attack ([`super::windup::ANNOUNCERS`]).
+    announcers: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -337,7 +343,7 @@ struct WorldState {
     objects: Option<Objects>,
     objects_tried: bool,
     /// Dependencies.
-    deps: deps::Deps,
+    deps: super::dep_tables::Deps,
     /// World view.
     view: view::ViewState,
     /// Area effects.
@@ -368,18 +374,12 @@ struct WorldState {
     /// Client: emerging copies whose emerge is held in the Step running now
     /// (`emerge_glue`).
     emerge_held: Vec<usize>,
-    /// Host: damage reports that arrived while frozen (a deactivated enemy
-    /// cannot take a hull write); they wait for the first running frame.
-    held_reports: Vec<ndml_net::msg::DamageReport>,
-    /// Host: status report entries held the same way (frozen, or the enemy
-    /// deactivated), the newest per (peer, enemy).
-    held_status: ndml_net::status::StatusHold,
+    /// The world's own per-run tables, replaced whole at a run's start.
+    run: RunTables,
     /// Client: the frame the last freeze ended (for the stray log).
     resumed_at: u64,
-    /// Client: enemies made here that no table took (key -> maker object,
-    /// frame made, made while frozen): named when they turn up as strays.
-    untracked: HashMap<usize, (Option<u32>, u64, bool)>,
-    /// Client: strays removed, and the first ones logged in full.
+    /// Client: strays removed in this process, and the first ones logged in
+    /// full.
     strays: u64,
     sps: f64,
     frame: u64,
@@ -392,17 +392,10 @@ struct WorldState {
     new_markers: Vec<(Value, bool)>,
     /// The client's render clock.
     repl: clock::ReplState,
-    /// Client: copies dying the host's death (key -> frame): asteroids
-    /// through their own Step, the others through their Destroy event. Left
-    /// alone by the Step hold; their vetoed debris and drops not logged.
-    dying: HashMap<usize, u64>,
     /// Client: how many copies' Destroy events are running now (nested when
     /// one destroys another): [`HOST_DEATH_ONLY`](names::HOST_DEATH_ONLY)
     /// and `checkDestroy*` are skipped, what they make is scratch.
-    copy_deaths: u32,
-    /// Client: copies removed in the last 30 frames (key -> net id, frame),
-    /// named in the stray log.
-    removed: HashMap<usize, (NetId, u64)>,
+    copy_deaths: CallDepth,
     /// Client: the copies' poses this frame, as put in the controller's Step,
     /// for putting them there again at the start of the End Step.
     early_poses: Vec<(Value, Vec2, f32)>,
@@ -423,6 +416,29 @@ struct WorldState {
     followers: followers::FollowersState,
     /// Shared enemy shots.
     shots: shot_glue::ShotsState,
+}
+
+impl WorldState {
+    /// A shared run starts: the last run's tables go.
+    fn run_start(&mut self) {
+        self.run = RunTables::default();
+        self.host.clear();
+        self.client.clear();
+        self.ents.clear();
+        self.gate_running = false;
+        self.deps.clear();
+        self.view = view::ViewState::default();
+        self.area.clear();
+        self.cover.clear();
+        self.decoy.clear();
+        self.ondeath.clear();
+        self.lit.clear();
+        self.follow = follow::FollowState::default();
+        self.followers = followers::FollowersState::default();
+        self.orbs.clear();
+        self.shots.clear();
+        self.transfer.run_start();
+    }
 }
 
 /// Counters the hot hooks keep without the world lock.
@@ -449,11 +465,11 @@ pub struct WorldHooks {
     st: Mutex<WorldState>,
     h: Handles,
     meter: Meter,
-    /// Host: instances whose Destroy event ran since the last run step
-    /// (keys), from the event observer. Its own lock, held only to push or
+    /// Host: instances whose Destroy event ran since the last run step (by
+    /// instance), from the event observer. Its own lock, held only to push or
     /// drain: the observer never takes the world's (a Destroy event can run
     /// inside any GML call, the mod's own included).
-    destroyed_seen: Mutex<Vec<usize>>,
+    destroyed_seen: Mutex<Vec<InstKey>>,
     /// Shared damage (`crate::damage`): measurement, reports, prediction.
     pub(crate) dmg: Arc<crate::damage::glue::DamageHooks>,
     /// Shared enemy shots' own flags.
@@ -877,6 +893,10 @@ impl WorldHooks {
                     .collect(),
                 effect: self.asset(call, classify::parent::EFFECT),
                 pooled: self.asset(call, classify::parent::EFFECT_POOLED),
+                announcers: super::windup::ANNOUNCERS
+                    .iter()
+                    .filter_map(|n| self.asset(call, n))
+                    .collect(),
             };
             log::info!(
                 "co-op world: objects resolved (oSolid {}, oCollectable {}, oPlayerAttack {:?})",
@@ -907,19 +927,21 @@ impl WorldHooks {
                 .unwrap_or(false)
     }
 
-    /// `object_exists(obj)` (false without the builtin).
+    /// Whether `obj` is an object of this game, without a report (false without
+    /// `object_exists`).
     pub(super) fn object_known(&self, call: &Call<'_>, obj: u32) -> bool {
-        self.h.object_exists.is_some_and(|b| {
-            call.call_builtin(b, &[Value::object(obj)])
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        })
+        object_check(call, self.h.object_exists, obj, false).usable
     }
 
-    /// The class of an object the game is using (cached). `check`: first ask
-    /// `object_exists` (for indices from the network).
-    fn class_of(&self, call: &Call<'_>, obj: u32, check: bool) -> Option<Class> {
+    /// Whether `obj`, an index from a message, is an object of this game
+    /// ([`object_here`]).
+    pub(super) fn object_here(&self, call: &Call<'_>, obj: u32) -> bool {
+        object_here(call, self.h.object_exists, obj)
+    }
+
+    /// The class of object `obj` (cached), `None` when it is not an object of
+    /// this game.
+    fn class_of(&self, call: &Call<'_>, obj: u32) -> Option<Class> {
         let objs = {
             let st = self.lock();
             if let Some(c) = st.classes.get(&obj) {
@@ -927,15 +949,8 @@ impl WorldHooks {
             }
             st.objects.clone()?
         };
-        if check {
-            let ok = call
-                .call_builtin(self.h.object_exists?, &[Value::object(obj)])
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if !ok {
-                return None;
-            }
+        if !self.object_known(call, obj) {
+            return None;
         }
         let class = if Some(obj) == objs.warning {
             Class::Marker { portal: false }
@@ -985,7 +1000,7 @@ impl WorldHooks {
         let mut out = Vec::new();
         let mut missing = 0;
         for obj in 0..4096u32 {
-            match self.class_of(call, obj, true) {
+            match self.class_of(call, obj) {
                 None => {
                     missing += 1;
                     if missing >= 64 {
@@ -1113,8 +1128,8 @@ impl WorldHooks {
         {
             let mut st = self.lock();
             let frame = st.frame;
-            st.dying.retain(|_, f| *f + 30 >= frame);
-            st.removed.retain(|_, (_, f)| *f + 30 >= frame);
+            st.run.dying.expire(frame);
+            st.run.removed.retain(|_, (_, f)| *f + 30 >= frame);
         }
         let frame = self.lock().frame;
         self.dmg.log_line(frame);
@@ -1141,21 +1156,7 @@ impl WorldHooks {
             Transition::Start(role) => {
                 let attack = {
                     let mut st = self.lock();
-                    st.host.clear();
-                    st.client.clear();
-                    st.ents.clear();
-                    st.gate_running = false;
-                    st.deps.clear();
-                    st.view = view::ViewState::default();
-                    st.area.clear();
-                    st.cover.clear();
-                    st.decoy.clear();
-                    st.ondeath.clear();
-                    st.lit.clear();
-                    st.follow = follow::FollowState::default();
-                    st.followers = followers::FollowersState::default();
-                    st.orbs.clear();
-                    st.shots.clear();
+                    st.run_start();
                     st.objects.as_ref().and_then(|o| o.player_attack)
                 };
                 log::info!("co-op world: shared world on as {role:?}");
@@ -1300,7 +1301,7 @@ impl WorldHooks {
         // frame turns (so they are in its snapshot and not missed).
         // First what ran its Destroy event since the last frame (before this
         // frame finds it gone): every tracked instance, dependency or enemy;
-        // `destroying` ignores the rest.
+        // `destroying_instance` ignores the rest.
         let seen = std::mem::take(
             &mut *self
                 .destroyed_seen
@@ -1371,10 +1372,11 @@ impl WorldHooks {
 
     /// Host: these ran their Destroy event since the last run step (each a
     /// `Destroyed` despawn unless it dies).
-    fn host_destroyed_seen(&self, seen: Vec<usize>) {
+    fn host_destroyed_seen(&self, seen: Vec<InstKey>) {
         let mut st = self.lock();
-        for key in seen {
-            st.host.destroying(key);
+        for inst in seen {
+            let marked = st.host.destroying_instance(inst);
+            let _ = marked;
         }
         drop(st);
     }
@@ -1384,11 +1386,11 @@ impl WorldHooks {
         let new = crate::damage::glue::DamageHooks::status_entries(inbox);
         let (entries, ids) = {
             let mut st = self.lock();
-            if new.is_empty() && st.held_status.is_empty() {
+            if new.is_empty() && st.run.held_status.is_empty() {
                 return;
             }
             let frozen = st.frozen;
-            let all = st.held_status.frame(new, frozen);
+            let all = st.run.held_status.frame(new, frozen);
             if all.is_empty() {
                 return;
             }
@@ -1402,7 +1404,7 @@ impl WorldHooks {
             .dmg
             .host_status(call, entries, &|n| ids.get(&n).cloned());
         if !held.is_empty() {
-            self.lock().held_status.hold(held);
+            self.lock().run.held_status.hold(held);
         }
     }
 
@@ -1442,12 +1444,13 @@ impl WorldHooks {
         {
             let mut st = self.lock();
             if st.frozen {
-                st.held_reports.append(&mut reports);
-                st.held_reports = crate::damage::compact(std::mem::take(&mut st.held_reports));
+                st.run.held_reports.append(&mut reports);
+                st.run.held_reports =
+                    crate::damage::compact(std::mem::take(&mut st.run.held_reports));
                 return out;
             }
-            if !st.held_reports.is_empty() {
-                let mut held = std::mem::take(&mut st.held_reports);
+            if !st.run.held_reports.is_empty() {
+                let mut held = std::mem::take(&mut st.run.held_reports);
                 held.append(&mut reports);
                 reports = held;
             }
@@ -1476,8 +1479,8 @@ impl WorldHooks {
         let mut st = self.lock();
         // Entries for enemies the game has deactivated: again next frame.
         if !held.is_empty() {
-            st.held_reports.extend(held);
-            st.held_reports = crate::damage::compact(std::mem::take(&mut st.held_reports));
+            st.run.held_reports.extend(held);
+            st.run.held_reports = crate::damage::compact(std::mem::take(&mut st.run.held_reports));
         }
         for (n, p, h) in killers {
             st.host.set_damager(n, p, h);
@@ -1558,8 +1561,9 @@ impl WorldHooks {
                     && m.rarity.is_finite()
                     && h.enemy_type.is_some()
                     && h.rarity.is_some()
+                    && self.object_here(call, u32::from(m.object))
                     && matches!(
-                        self.class_of(call, u32::from(m.object), true),
+                        self.class_of(call, u32::from(m.object)),
                         Some(Class::Enemy { .. })
                     ) =>
             {
@@ -1792,9 +1796,7 @@ impl WorldHooks {
         for m in f.markers {
             self.show_marker(call, m);
         }
-        for s in pending {
-            self.spawn_one(call, s);
-        }
+        self.make_copies(call, pending);
         self.gen_client_frame(call);
         self.tick_deps_client(call);
         self.view_client(call);
@@ -1807,6 +1809,13 @@ impl WorldHooks {
         let mut out = self.damage_frame();
         out.extend(self.view_inputs_client(call));
         out
+    }
+
+    /// Client: the frame's copies are made.
+    fn make_copies(&self, call: &Call<'_>, pending: Vec<EnemySpawn>) {
+        for s in pending {
+            self.spawn_one(call, s);
+        }
     }
 
     /// Client: put every live copy on this frame's pose now, in the
@@ -1988,12 +1997,16 @@ impl WorldHooks {
     /// then given the host's state (the generic transfer, `gen_glue.rs`).
     fn spawn_one(&self, call: &Call<'_>, s: EnemySpawn) {
         let obj = u32::from(s.object);
+        if !self.object_here(call, obj) {
+            self.lock().client.skipped(s.net_id);
+            return;
+        }
         // A dependency: not an enemy, but one refers to it.
         let dep = s.is_dependency();
         if dep {
             self.lock().deps.kinds.insert(obj);
         }
-        if !dep && !self.class_of(call, obj, false).is_some_and(Class::is_enemy) {
+        if !dep && !self.class_of(call, obj).is_some_and(Class::is_enemy) {
             info_once(
                 &format!("world-skip-{obj}"),
                 &format!(
@@ -2344,7 +2357,8 @@ impl WorldHooks {
         self.destroyed_seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&key)
+            .iter()
+            .any(|r| r.addr == key)
     }
 
     fn host_tick(&self, me: &Instance<'_>) {
@@ -2381,7 +2395,7 @@ impl WorldHooks {
             self.destroyed_seen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|k| *k != key);
+                .retain(|r| r.addr != key);
         }
         if let Seen::Known(id) = seen {
             self.dmg.host_watch(key, id, r.hull.unwrap_or(0.0));
@@ -2392,6 +2406,9 @@ impl WorldHooks {
         let Ok(id) = me.builtin_value(bv::ID) else {
             return;
         };
+        // This instance, not a dependency gone from its address.
+        let dependency = crate::ids::id_number(&id)
+            .is_some_and(|stamp| self.lock().deps.is_dependency(InstKey { addr: key, stamp }));
         let f = FirstSight {
             id,
             object: obj,
@@ -2405,7 +2422,7 @@ impl WorldHooks {
                 .and_then(|v| me.get_f64(v))
                 .unwrap_or(f64::from(r.hull.unwrap_or(0.0))) as f32,
             image_index: read(me, bv::IMAGE_INDEX).unwrap_or(0.0),
-            dependency: self.lock().deps.host.contains_key(&key),
+            dependency,
         };
         let id = f.id.clone();
         let net = self.lock().host.add(key, f);
@@ -2425,7 +2442,7 @@ impl WorldHooks {
                     {
                         let mut st = self.lock();
                         let frame = st.frame;
-                        st.removed.insert(key, (p.net_id, frame));
+                        st.run.removed.insert(key, (p.net_id, frame));
                     }
                     self.dmg.copy_removed(key);
                     self.remove_puppet(call, me, r, p.pos, p.net_id);
@@ -2502,11 +2519,13 @@ impl WorldHooks {
     /// its maker, its age, the freeze around it and whether its `hull` was
     /// ever assigned.
     fn log_stray(&self, call: &Call<'_>, me: &Instance<'_>, key: usize) {
+        let id = me.builtin_value(bv::ID).ok();
+        let stamp = id.as_ref().and_then(crate::ids::id_number);
         let (info, frame, resumed_at, frozen, n) = {
             let mut st = self.lock();
             st.strays += 1;
             (
-                st.untracked.remove(&key),
+                stamp.and_then(|s| st.run.untracked.remove(key, s)),
                 st.frame,
                 st.resumed_at,
                 st.frozen,
@@ -2534,7 +2553,6 @@ impl WorldHooks {
         // What the tables know of this instance by its id (keys are
         // addresses): a live copy under another key, a copy removed or
         // being dropped.
-        let id = me.builtin_value(bv::ID).ok();
         let known = {
             let st = self.lock();
             let by_id = id.as_ref().and_then(|i| st.client.live_by_id(i));
@@ -2542,7 +2560,7 @@ impl WorldHooks {
                 Some((net, k)) => format!(
                     "; the table's live copy {net} has this id at key {k:#x} (this key {key:#x})"
                 ),
-                None => match st.removed.get(&key) {
+                None => match st.run.removed.get(&key) {
                     Some((net, at)) => format!(
                         "; copy {net} removed {} frames ago at this key",
                         frame.saturating_sub(*at)
@@ -2628,7 +2646,7 @@ impl WorldHooks {
             let _ = me.set_f64(hp, 0.0);
             let mut st = self.lock();
             let frame = st.frame;
-            st.dying.insert(me.key(), frame);
+            st.run.dying.note(me.key(), &r.id, frame);
             return;
         }
         // A dependency (a station core, the Star Eater's legs) is no enemy:
@@ -2692,19 +2710,15 @@ impl WorldHooks {
         {
             let mut st = self.lock();
             let frame = st.frame;
-            st.dying.insert(me.key(), frame);
-            st.copy_deaths += 1;
+            st.run.dying.note(me.key(), id, frame);
+            st.copy_deaths.enter("the joining game's copy-death depth");
         }
         self.dmg.begin_host_death();
         if let Some(b) = self.h.destroy {
             let _ = me.call_builtin(b, &[id.clone(), Value::Bool(true)]);
         }
         self.dmg.end_host_death();
-        let outer = {
-            let mut st = self.lock();
-            st.copy_deaths = st.copy_deaths.saturating_sub(1);
-            st.copy_deaths == 0
-        };
+        let outer = self.lock().copy_deaths.leave() == 0;
         // The enemies it made go before anyone's Step reads their unset
         // state (as after a predicted death).
         if outer {
@@ -2715,7 +2729,7 @@ impl WorldHooks {
     /// Client, before a [`names::HOST_DEATH_ONLY`] script: skipped while a
     /// copy dies the host's death.
     fn skip_in_copy_death(&self, call: &mut Call<'_>) {
-        if self.role() == ROLE_CLIENT && self.lock().copy_deaths > 0 {
+        if self.role() == ROLE_CLIENT && self.lock().copy_deaths.inside() {
             call.skip_original();
             let _ = call.set_return(0.0);
         }
@@ -2724,7 +2738,8 @@ impl WorldHooks {
     /// Host, before the builtin `instance_destroy` (`()` = `self`, or
     /// `(target[, execute_event])`): a tracked enemy destroyed with its
     /// Destroy event is despawned as `Destroyed` unless it died (a missile
-    /// that went off: its blast runs on the joining side too).
+    /// that went off: its blast runs on the joining side too). Marked by the
+    /// instance, not its address.
     fn host_destroying(&self, call: &Call<'_>) {
         if self.role() != ROLE_HOST {
             return;
@@ -2736,25 +2751,29 @@ impl WorldHooks {
         if !event {
             return;
         }
-        let mut keys = Vec::new();
+        let stamp_if_tracked = |inst: &Instance<'_>| {
+            let addr = inst.key();
+            if !self.lock().host.is_tracked(addr) {
+                return None;
+            }
+            let stamp = inst
+                .builtin_value(bv::ID)
+                .ok()
+                .as_ref()
+                .and_then(crate::ids::id_number)?;
+            Some(InstKey { addr, stamp })
+        };
+        let mut insts = Vec::new();
         match call.arg_value(0) {
-            None => keys.extend(call.instance().map(|i| i.key())),
+            None => insts.extend(call.instance().as_ref().and_then(stamp_if_tracked)),
             Some(target) => {
-                let _ = call.with(&target, |inst, _| keys.push(inst.key()));
+                let _ = call.with(&target, |inst, _| insts.extend(stamp_if_tracked(&inst)));
             }
         }
-        if keys.is_empty() {
-            return;
-        }
-        {
-            let mut st = self.lock();
-            for k in &keys {
-                st.host.destroying(*k);
-            }
-        }
+        insts.retain(|i| self.lock().host.destroying_instance(*i));
         // Its Destroy event runs on the joining game too: with this state.
-        for k in keys {
-            self.gen_host_last_now(call, k);
+        for i in insts {
+            self.gen_host_last_now(call, i.addr);
         }
     }
 
@@ -2777,6 +2796,19 @@ impl WorldHooks {
         a
     }
 
+    /// Client: whether `me` is a copy dying the host's death.
+    fn dying_copy(&self, me: &Instance<'_>) -> bool {
+        let addr = me.key();
+        if self.lock().run.dying.at(addr).is_none() {
+            return false;
+        }
+        me.builtin_value(bv::ID)
+            .ok()
+            .as_ref()
+            .and_then(crate::ids::id_number)
+            .is_some_and(|stamp| self.lock().run.dying.is(InstKey { addr, stamp }))
+    }
+
     /// Client, before a copy's own Step or Begin Step: a hull below the host's
     /// last (what this game's own code took off since the End Step tick) is
     /// set to the host's for the event; after the event the local drop is
@@ -2793,7 +2825,7 @@ impl WorldHooks {
         let key = me.key();
         let host = {
             let st = self.lock();
-            if !st.client.owns(key) || st.dying.contains_key(&key) {
+            if !st.client.owns(key) {
                 return;
             }
             match st.client.host_hull_alive(key) {
@@ -2801,7 +2833,7 @@ impl WorldHooks {
                 None => return,
             }
         };
-        if cur >= host - 1e-3 || self.dmg.is_dying(key) {
+        if cur >= host - 1e-3 || self.dmg.is_dying(key) || self.dying_copy(me) {
             return;
         }
         let _ = me.set_f64(h, host);
@@ -2999,7 +3031,7 @@ impl WorldHooks {
             // A copy of the caller, of the caller's object.
             CreatePath::Copy => call.instance().as_ref().and_then(object_of)?,
         };
-        let class = self.class_of(call, obj, false)?;
+        let class = self.class_of(call, obj)?;
         if path == CreatePath::Copy && class.is_enemy() {
             // `instance_copy` of an enemy (a Serpent building its chain).
             // Host: its first state says so, and the copy's set-up step is
@@ -3065,7 +3097,7 @@ impl WorldHooks {
                 .instance()
                 .as_ref()
                 .and_then(object_of)
-                .and_then(|o| self.class_of(call, o, false))
+                .and_then(|o| self.class_of(call, o))
                 .is_some_and(|c| matches!(c, Class::Marker { .. }));
         if !class.replicated() && !dep_kind {
             return None;
@@ -3081,7 +3113,7 @@ impl WorldHooks {
             && caller
                 .as_ref()
                 .and_then(object_of)
-                .and_then(|o| self.class_of(call, o, false))
+                .and_then(|o| self.class_of(call, o))
                 .is_some_and(Class::is_enemy);
         if role == ROLE_HOST {
             // Generic transfer: parts, members and missiles are replicated
@@ -3115,7 +3147,7 @@ impl WorldHooks {
                 caller_key.is_some_and(|k| st.transfer.scratch.iter().any(|s| s.0 == k)),
                 // A copy's Destroy event (`die_like_host`): the boxes and
                 // cars it breaks into, a dweller's spawn.
-                st.copy_deaths > 0,
+                st.copy_deaths.inside(),
             )
         };
         let by_copy = by_building || caller_owner.is_some() || fresh_owner.is_some() || by_death;
@@ -3136,12 +3168,9 @@ impl WorldHooks {
             if let Err(e) = call.set_return(names::NOONE) {
                 warn_once("world-veto", &format!("co-op world: create veto: {e}"));
             }
-            {
-                // A dying asteroid's debris and drops: expected, not logged.
-                let st = self.lock();
-                if caller_key.is_some_and(|k| st.dying.contains_key(&k)) {
-                    return None;
-                }
+            // A dying asteroid's debris and drops: expected, not logged.
+            if caller.as_ref().is_some_and(|c| self.dying_copy(c)) {
+                return None;
             }
             let by = call.instance().as_ref().and_then(object_of);
             info_once(&format!("world-veto-{obj}-{by:?}"), &{
@@ -3178,8 +3207,13 @@ impl WorldHooks {
             }
         } else if let PartNote::SharedShot { scratch } = note {
             self.shot_created(call, scratch);
-        } else if let PartNote::Windup { scratch, free } = note {
-            self.windup_created(call, scratch, free);
+        } else if let PartNote::Windup {
+            scratch,
+            free,
+            announced,
+        } = note
+        {
+            self.windup_created(call, scratch, free, announced);
         } else if let PartNote::Made = note {
             self.dep_maker_made(call);
             self.gen_member_made(call);
@@ -3212,12 +3246,17 @@ impl WorldHooks {
             }
             PartNote::Untracked(maker) => {
                 let (frame, frozen) = (st.frame, st.frozen);
-                st.untracked.retain(|_, u| frame.saturating_sub(u.1) < 600);
-                st.untracked.insert(key, (maker, frame, frozen));
+                let untracked = &mut st.run.untracked;
+                untracked.retain(|_, _, u| frame.saturating_sub(u.1) < 600);
+                if let Some(stamp) = crate::ids::id_number(&id) {
+                    untracked.insert(key, stamp, (maker, frame, frozen));
+                }
             }
             PartNote::HostCopy => {
                 let frame = st.frame;
-                st.transfer.copy_born.insert(key, frame);
+                if let Some(stamp) = crate::ids::id_number(&id) {
+                    st.transfer.copy_born.insert(key, stamp, frame);
+                }
             }
             PartNote::Marker(_)
             | PartNote::SharedShot { .. }
@@ -3255,7 +3294,7 @@ impl WorldHooks {
         }
         // A copy dying the host's death (its Destroy event, the Dweller's
         // calls `checkDestroy`): the host ran its death path.
-        let owned = self.lock().copy_deaths > 0
+        let owned = self.lock().copy_deaths.inside()
             || call.instance().is_some_and(|me| {
                 let key = me.key();
                 self.lock().client.owns(key) && !self.dmg.is_dying(key)
@@ -3300,9 +3339,19 @@ impl WorldHooks {
         let Some(id) = self.lock().host.id_of(key) else {
             return;
         };
-        if !self.exists(call, &id) {
+        // The tracked enemy at the address must be this instance.
+        let Some(stamp) = me
+            .builtin_value(bv::ID)
+            .ok()
+            .as_ref()
+            .and_then(crate::ids::id_number)
+        else {
+            return;
+        };
+        let inst = InstKey { addr: key, stamp };
+        if crate::ids::id_number(&id) == Some(stamp) && !self.exists(call, &id) {
             let mut st = self.lock();
-            st.host.killed(key);
+            st.host.killed_instance(inst);
         }
     }
 
@@ -3328,11 +3377,11 @@ impl WorldHooks {
         }
     }
 
-    /// Client, before a script in [`COPY_VIEW_DEATHS`] or `destroyOutside`
-    /// (the shots' bracket calls it first): not on a replicated copy (the
-    /// host's ends it, by the host's view, and its end comes as a despawn).
-    /// Keyed on the instance being a copy, whatever its object. Returns
-    /// whether it was skipped.
+    /// Client, before a script in [`names::COPY_VIEW_DEATHS`] or
+    /// `destroyOutside` (the shots' bracket calls it first): not on a
+    /// replicated copy (the host's ends it, by the host's view, and its end
+    /// comes as a despawn). Keyed on the instance being a copy, whatever its
+    /// object. Returns whether it was skipped.
     pub(super) fn skip_view_death(&self, call: &mut Call<'_>) -> bool {
         if self.role() != ROLE_CLIENT {
             return false;
@@ -3347,20 +3396,6 @@ impl WorldHooks {
         true
     }
 }
-
-/// Scripts by which an enemy ends itself for being outside this game's view
-/// (`viewX`, `viewY`, `viewWidth`, `viewHeight`), besides the game's general
-/// one, `destroyOutside`, which no replicated copy runs either (the shots'
-/// bracket, `shots_glue.rs`, calls [`WorldHooks::skip_view_death`] first):
-/// the two that test the view inline. The joining game's view is not the
-/// host's, so on a copy they would end it early or late; the host's end comes
-/// as a despawn. A list by name: nothing else in the game marks these two.
-pub(super) const COPY_VIEW_DEATHS: [&str; 2] = [
-    "gml_Script_starEaterDestroyOutside",
-    // The cargo engine's and cars' Step: past the view and moving away, the
-    // train ends (`destroyOutside`, `instance_destroy`).
-    "gml_Script_destroyTrain",
-];
 
 /// Where an instance the ticks missed is (`WorldHooks::presence`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3385,10 +3420,14 @@ enum PartNote {
     /// joining game's scratch (`scratch`; `false` there: the mod's own).
     SharedShot { scratch: bool },
     /// An enemy's wind-up (`windup.rs`): the host's birth to check at the
-    /// frame's end, or a joining game's copy's own (`scratch`); `free`: what
-    /// a shared shot's ending made, or its lineage (`windup::free`): the
-    /// host's with no follow test.
-    Windup { scratch: bool, free: bool },
+    /// frame's end, or a joining game's copy's own (`scratch`). `free`: the
+    /// host's with no follow test (`windup::host_wherever`). `announced`: free
+    /// only because an effect that makes an attack made it.
+    Windup {
+        scratch: bool,
+        free: bool,
+        announced: bool,
+    },
     /// Client: an enemy a copy's set-up step made (generic transfer).
     Scratch,
     /// Client: an enemy no table takes (its maker's object, if any).
@@ -3430,15 +3469,59 @@ const CREATE_BUILTINS: [(&str, CreatePath); 3] = [
     ("instance_copy", CreatePath::Copy),
 ];
 
+/// Whether `obj`, an object index from a message, is an object of this game.
+/// A refused index is logged once and never handed to the game.
+#[must_use]
+pub(crate) fn object_here(call: &Call<'_>, exists: Option<Builtin>, obj: u32) -> bool {
+    let v = object_check(call, exists, obj, true);
+    if v.report {
+        log::warn!(
+            "co-op world: object index {obj} in a message is not an object in this game; \
+             what names it is dropped"
+        );
+    }
+    v.usable
+}
+
+thread_local! {
+    /// The game thread's answers; the object table is fixed for the game's
+    /// life.
+    static OBJECTS_HERE: std::cell::RefCell<classify::ObjectsHere> = std::cell::RefCell::default();
+}
+
+/// [`classify::ObjectsHere::check`] on the game thread's answers, asked with
+/// `object_exists`. No borrow is held across the call into the game.
+fn object_check(
+    call: &Call<'_>,
+    exists: Option<Builtin>,
+    obj: u32,
+    from_message: bool,
+) -> classify::ObjectVerdict {
+    let mut here = OBJECTS_HERE.take();
+    let v = here.check(obj, from_message, || {
+        exists.and_then(|b| {
+            call.call_builtin(b, &[Value::object(obj)])
+                .ok()
+                .and_then(|v| v.as_bool())
+        })
+    });
+    OBJECTS_HERE.set(here);
+    v
+}
+
+/// A world hook that did not register is logged and reported. A refused
+/// protection makes every run solo; any other leaves co-op runs on.
 fn hook_or_warn(name: &str, r: Result<(), Error>) {
     if let Err(e) = r {
         log::warn!("co-op world: unable to hook {name} ({e})");
+        crate::loadout_glue::note_failed(name);
     }
 }
 
-/// Every birth through one place: the builtins that create instances, or,
-/// when the loader cannot hook builtins, the script `instance_create` (then
-/// `createSafe`, `instance_copy`, ... are unseen).
+/// Every birth through one place: the builtins that create instances, or, when
+/// the loader cannot hook builtins, the script `instance_create` (then
+/// `createSafe`, `instance_copy`, ... are unseen). With neither, co-op runs are
+/// off.
 fn register_creates(ctx: &ModContext, w: &Arc<WorldHooks>) {
     let mut builtins = 0;
     let mut depth = false;
@@ -3479,21 +3562,22 @@ fn register_creates(ctx: &ModContext, w: &Arc<WorldHooks>) {
 
 /// The set-up rule (host): which instances ran user event 0 before their
 /// first state. Trusted once it has seen one (a refused or idle observer
-/// leaves the `instance_copy` rule in charge).
+/// leaves the `instance_copy` rule in charge). Each record is by instance.
 fn register_setup_observer(ctx: &ModContext, w: &Arc<WorldHooks>) {
     let c = Arc::clone(w);
     match ctx.observe_event(ndml_sdk::EVENT_OTHER, ndml_sdk::user_event(0), move |e| {
         if c.role() == ROLE_HOST
             && let Some(i) = e.instance()
         {
-            let mut st = c.lock();
             if e.after {
-                st.transfer.in_setup.remove(&i.key());
+                c.lock().transfer.in_setup.take(i.key());
                 return;
             }
+            let id = crate::ids::observed_id(e.id);
+            let mut st = c.lock();
             let frame = st.frame;
-            st.transfer.setup_seen.insert(i.key(), frame);
-            st.transfer.in_setup.insert(i.key());
+            st.transfer.setup_seen.insert(i.key(), id, frame);
+            st.transfer.in_setup.insert(i.key(), id, ());
             st.transfer.observer = true;
         }
     }) {
@@ -3512,10 +3596,11 @@ fn register_setup_observer(ctx: &ModContext, w: &Arc<WorldHooks>) {
             && let (Some(i), Some(o)) = (e.instance(), e.other())
             && o.key() != i.key()
         {
+            let id = crate::ids::observed_id(e.id);
             let mut st = c.lock();
-            if !st.transfer.in_setup.contains(&i.key()) {
+            if st.transfer.in_setup.get(i.key(), id).is_none() {
                 let frame = st.frame;
-                st.transfer.event1_by_maker.insert(i.key(), frame);
+                st.transfer.event1_by_maker.insert(i.key(), id, frame);
             }
         }
     }) {
@@ -3535,6 +3620,7 @@ fn register_dep_destroy_observer(ctx: &ModContext, w: &Arc<WorldHooks>) {
     const EVENT_DESTROY: i32 = 1;
     let c = Arc::clone(w);
     match ctx.observe_event(EVENT_DESTROY, 0, move |e| {
+        // Host only; stamped with the id the observer is handed.
         if !e.after
             && c.role() == ROLE_HOST
             && let Some(i) = e.instance()
@@ -3542,7 +3628,10 @@ fn register_dep_destroy_observer(ctx: &ModContext, w: &Arc<WorldHooks>) {
             c.destroyed_seen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(i.key());
+                .push(InstKey {
+                    addr: i.key(),
+                    stamp: crate::ids::observed_id(e.id),
+                });
         }
     }) {
         Ok(()) => log::info!("co-op world: observing Destroy events (despawn causes)"),
@@ -3558,7 +3647,7 @@ fn register_dep_destroy_observer(ctx: &ModContext, w: &Arc<WorldHooks>) {
 /// Step starts its own death (the Star Eater's controller, a boss's phases)
 /// is covered unnamed. Not inside a call made under the world lock (a Step
 /// the mod runs itself). A copy also never ends itself by this game's view
-/// ([`COPY_VIEW_DEATHS`]).
+/// ([`names::COPY_VIEW_DEATHS`]).
 fn register_copy_step_hold(ctx: &ModContext, w: &Arc<WorldHooks>) {
     /// GameMaker's Step event kind; numbers 0 Step, 1 Begin Step, 2 End Step.
     const EVENT_STEP: i32 = 3;
@@ -3591,11 +3680,14 @@ fn register_copy_step_hold(ctx: &ModContext, w: &Arc<WorldHooks>) {
         Ok(()) => log::info!(
             "co-op world: copies' own Steps run on the host's hull while the host's live"
         ),
-        Err(e) => log::warn!(
-            "co-op world: {e}; a copy whose Step starts its own death may die before the host's"
-        ),
+        Err(e) => {
+            log::warn!(
+                "co-op world: {e}; a copy whose Step starts its own death may die before the host's"
+            );
+            crate::loadout_glue::note_failed(names::COPY_STEP_HOLD);
+        }
     }
-    for name in COPY_VIEW_DEATHS {
+    for name in names::COPY_VIEW_DEATHS {
         let c = Arc::clone(w);
         hook_or_warn(
             name,
@@ -3640,9 +3732,11 @@ fn register_deaths(ctx: &ModContext, w: &Arc<WorldHooks>) {
     }
 }
 
-/// Register the shared world's hooks (none when it is off).
+/// Register the shared world's hooks (none, and every run solo, without an
+/// essential handle).
 pub fn register(ctx: &ModContext, w: &Arc<WorldHooks>) {
     if !w.on {
+        crate::loadout_glue::note_failed(names::WORLD_HANDLES);
         return;
     }
     if w.h.reflect.is_none() {
@@ -3838,6 +3932,65 @@ fn register_view(ctx: &ModContext, w: &Arc<WorldHooks>) {
 }
 
 #[cfg(test)]
+mod required_hook_tests {
+    use super::names;
+    use crate::loadout::run_safety;
+
+    fn failed(name: &str) -> Vec<String> {
+        vec![name.to_owned()]
+    }
+
+    /// Any one of the world's protections refused makes every run solo, and
+    /// the reason names it and what would go wrong.
+    #[test]
+    fn each_world_protection_refused_turns_coop_runs_off() {
+        let mut cases = vec![
+            (names::WORLD_HANDLES, "its own world"),
+            (names::TICK, "would see none"),
+            (names::INSTANCE_CREATE, "would not be refused"),
+            (names::SPAWN_ENEMIES, "own wave director"),
+            (names::CHOOSE_TARGET, "never go after the joining player"),
+            (names::COPY_STEP_HOLD, "before the host's"),
+            (names::STANDIN_OBSERVERS, "the host's ship instead"),
+            (names::STANDIN_DEATHS, "kill procs would happen there"),
+            (names::ACTIVATE_REGION, "would end itself"),
+            (names::CONTROLLER_END_STEP, "not be posed"),
+        ];
+        cases.extend(
+            names::CHECK_DESTROY
+                .iter()
+                .map(|&n| (n, "deaths could not be shared")),
+        );
+        cases.extend(names::HOST_DEATH_ONLY.iter().map(|&n| (n, "given again")));
+        cases.extend(names::WAVE_ALARMS.iter().map(|&n| (n, "own wave director")));
+        cases.extend(
+            names::COPY_VIEW_DEATHS
+                .iter()
+                .map(|&n| (n, "by the joining game's view")),
+        );
+        cases.extend(
+            crate::world::shots::BEAM_COLLISIONS
+                .iter()
+                .chain(&crate::world::shots::BLAST_COLLISIONS)
+                .map(|&n| (n, "would hit as well as the host's")),
+        );
+        for (name, says) in cases {
+            let why = run_safety(&failed(name))
+                .unwrap_or_else(|| panic!("{name} refused: co-op runs stayed on"));
+            assert!(why.contains(name) && why.contains(says), "{name}: {why}");
+        }
+    }
+
+    /// A refused world hook outside the protections leaves co-op runs on.
+    #[test]
+    fn a_world_hook_outside_the_protections_leaves_coop_runs_on() {
+        for name in [names::SERPENT_CHAIN, names::DRAW_BEGIN] {
+            assert_eq!(run_safety(&failed(name)), None, "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod after_hook_tests {
     use super::{AfterHook, OwnPick, after_hook, keeps_own_pick};
 
@@ -3883,5 +4036,38 @@ mod after_hook_tests {
         for pick in [None, Some(OWN_BALL)] {
             assert_eq!(after_hook(false, pick), AfterHook::GamesOwn);
         }
+    }
+}
+
+#[cfg(test)]
+mod run_table_tests {
+    use ndml_sdk::Value;
+
+    use super::WorldState;
+
+    /// A run's start forgets the world's own per-run tables but not the stray
+    /// count.
+    #[test]
+    fn a_run_start_forgets_the_worlds_own_run_tables() {
+        let mut st = WorldState::default();
+        st.run.held_reports.push(ndml_net::msg::DamageReport {
+            by: ndml_net::msg::PeerId(2),
+            entries: Vec::new(),
+        });
+        st.run.held_status.hold(vec![(
+            ndml_net::msg::PeerId(2),
+            ndml_net::status::StatusEntry::default(),
+        )]);
+        st.run.untracked.insert(1, 100_001, (None, 3, false));
+        st.run.dying.note(2, &Value::Real(100_002.0), 3);
+        st.run.removed.insert(3, (7, 3));
+        st.strays = 4;
+        st.run_start();
+        assert!(st.run.held_reports.is_empty());
+        assert!(st.run.untracked.is_empty());
+        assert_eq!(st.run.dying.at(2), None);
+        assert!(st.run.removed.is_empty());
+        assert!(st.run.held_status.is_empty());
+        assert_eq!(st.strays, 4, "the stray log's bound is the process's");
     }
 }
